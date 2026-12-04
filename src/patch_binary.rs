@@ -27,6 +27,10 @@ impl PatchLock {
         if handle.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
         }
+        #[cfg(all(windows, test))]
+        let waited = observe_contended_patch_lock(&absolute, handle)
+            .unwrap_or_else(|| unsafe { WaitForSingleObject(handle, 15_000) });
+        #[cfg(not(test))]
         let waited = unsafe { WaitForSingleObject(handle, 15_000) };
         if waited == 0 || waited == 0x80 {
             return Ok(Self(handle));
@@ -41,6 +45,56 @@ impl PatchLock {
         }
         Err(error)
     }
+}
+
+#[cfg(all(windows, test))]
+std::thread_local! {
+    static PATCH_LOCK_OBSERVER: std::cell::RefCell<Option<(PathBuf, std::sync::mpsc::Sender<bool>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn observe_patch_lock_for_test(
+    path: &Path,
+    ready: std::sync::mpsc::Sender<bool>,
+) -> Result<(), String> {
+    let path = fs::canonicalize(path).map_err(|error| error.to_string())?;
+    PATCH_LOCK_OBSERVER.with(|observer| {
+        let mut observer = observer.borrow_mut();
+        assert!(observer.is_none());
+        *observer = Some((path, ready));
+    });
+    Ok(())
+}
+
+#[cfg(all(windows, test))]
+fn observe_contended_patch_lock(
+    path: &Path,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<u32> {
+    use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
+    let ready = PATCH_LOCK_OBSERVER.with(|observer| {
+        let mut observer = observer.borrow_mut();
+        if observer.as_ref().is_some_and(|(expected, _)| expected == path) {
+            observer.take().map(|(_, ready)| ready)
+        } else {
+            None
+        }
+    })?;
+    let observed = unsafe { WaitForSingleObject(handle, 0) };
+    let contended = observed == WAIT_TIMEOUT;
+    let _ = ready.send(contended);
+    // If the mutex was acquired, keep that acquisition for the caller.
+    (!contended).then_some(observed)
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn with_patch_lock_for_test<T>(
+    path: &Path,
+    run: impl FnOnce() -> T,
+) -> Result<T, String> {
+    let _lock = PatchLock::acquire(path)?;
+    Ok(run())
 }
 
 #[cfg(windows)]
@@ -913,7 +967,13 @@ pub enum RepatchOutcome {
     Failed(String),
     /// An additive edit is locked; retry without ever killing a working LS.
     Deferred(String),
+    /// Confirmed settings disabled this automatic attempt.
+    #[cfg(windows)]
+    SkippedDisabled,
 }
+
+#[cfg(windows)]
+pub(crate) const AUTOMATIC_PATCH_DISABLED_MESSAGE: &str = "automatic patch is no longer enabled";
 
 /// Re-applies the rename to a binary that may have been reverted by an update.
 ///
@@ -924,20 +984,43 @@ pub enum RepatchOutcome {
 /// the same step - which is what enforces "no unpatched server keeps running"
 /// without ever touching the editor shell.
 pub fn repatch_if_needed(bin_path: &Path) -> RepatchOutcome {
-    repatch_with(bin_path, true)
+    repatch_with(bin_path, true, #[cfg(windows)] false)
 }
 
 #[cfg(windows)]
 pub(crate) fn repatch_before_launch(bin_path: &Path) -> RepatchOutcome {
-    repatch_with(bin_path, false)
+    repatch_with(bin_path, false, false)
 }
 
-fn repatch_with(bin_path: &Path, kill_locked: bool) -> RepatchOutcome {
+#[cfg(windows)]
+pub(crate) fn repatch_automatically(bin_path: &Path, kill_locked: bool) -> RepatchOutcome {
+    repatch_with(bin_path, kill_locked, true)
+}
+
+fn repatch_with(bin_path: &Path, kill_locked: bool, #[cfg(windows)] automatic: bool) -> RepatchOutcome {
     #[cfg(windows)]
     let _transaction = match PatchLock::acquire(bin_path) {
         Ok(lock) => lock,
         Err(e) => return RepatchOutcome::Failed(e),
     };
+    #[cfg(windows)]
+    if automatic {
+        use crate::settings::{ConfirmedSettingsErrorKind, Settings};
+        // A watchdog or shortcut may have waited while unpatch saved a decline
+        // and restored this file under the same lock.
+        match Settings::confirmed_auto_patch_wanted() {
+            Ok(true) => {}
+            Ok(false) => return RepatchOutcome::SkippedDisabled,
+            Err(kind) => {
+                let reason = match kind {
+                    ConfirmedSettingsErrorKind::LocationUnavailable => "automatic patch deferred: settings location is unavailable",
+                    ConfirmedSettingsErrorKind::ObservationFailed => "automatic patch deferred: settings could not be read consistently",
+                    ConfirmedSettingsErrorKind::InvalidContent => "automatic patch deferred: settings content is invalid",
+                };
+                return RepatchOutcome::Deferred(reason.into());
+            }
+        }
+    }
     #[cfg(windows)]
     let updater_dirs = crate::watchdog::updater_dirs();
     #[cfg(windows)]
@@ -1859,13 +1942,26 @@ mod tests {
 /// clean revert. The window has no console for the difference to appear on
 /// either.
 pub fn unpatch_all_binaries(inst: &Path) -> Vec<(String, Result<usize, String>)> {
+    unpatch_binaries_with_admission(binary_targets(inst), |_| Ok(()))
+}
+
+pub(crate) fn unpatch_binaries_with_admission<G>(
+    binaries: Vec<PathBuf>, admit: impl Fn(&Path) -> Result<G, String>,
+) -> Vec<(String, Result<usize, String>)> {
     let mut results = Vec::new();
-    for bin in binary_targets(inst) {
+    for bin in binaries {
         let label = bin
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
+        let _admission = match admit(&bin) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                results.push((label, Err(error)));
+                continue;
+            }
+        };
         // The proxy rename first: it is the one that stops the binary reading
         // our variable, and a revert that failed halfway should at least leave
         // the language server on the stock proxy channel. Silent - a build that

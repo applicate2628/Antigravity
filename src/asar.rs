@@ -66,6 +66,88 @@ pub fn read_asar_entry(app_asar: &Path, rel_path: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Checked input for Windows layout receiving. A missing member is the only
+/// successful absence result. The held review handle denies writing or deleting
+/// the archive, and its identity is received again before returning a result.
+#[cfg(windows)]
+pub(crate) fn read_asar_entry_checked(
+    app_asar: &Path,
+    rel_path: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    use crate::windows_coordinator::windows_installation::{CheckedPath, PathKind, PathPurpose};
+
+    let held = CheckedPath::open(app_asar, PathKind::File, PathPurpose::Review)
+        .map_err(|e| format!("ASAR open checked input: {e}"))?;
+    let mut file = File::open(held.as_path()).map_err(|e| format!("ASAR open: {e}"))?;
+    let result = read_checked_member(&mut file, rel_path);
+    let received = held.recheck().map_err(|e| format!("ASAR input changed: {e}"));
+    match (result, received) {
+        (Ok(member), Ok(())) => Ok(member),
+        (Err(error), Err(readback)) => Err(format!("{error}; {readback}")),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn read_header_sizes(file: &mut File) -> std::io::Result<(u32, u32)> {
+    let mut header_size_bytes = [0u8; 16];
+    file.read_exact(&mut header_size_bytes)?;
+    let header_size = u32::from_le_bytes([
+        header_size_bytes[4],
+        header_size_bytes[5],
+        header_size_bytes[6],
+        header_size_bytes[7],
+    ]);
+    let header_string_size = u32::from_le_bytes([
+        header_size_bytes[12],
+        header_size_bytes[13],
+        header_size_bytes[14],
+        header_size_bytes[15],
+    ]);
+    Ok((header_size, header_string_size))
+}
+
+#[cfg(windows)]
+fn read_checked_member(file: &mut File, rel_path: &str) -> Result<Option<Vec<u8>>, String> {
+    let (header_size, json_size) = read_header_sizes(file).map_err(|e| format!("ASAR header read: {e}"))?;
+    let file_size = file.metadata().map_err(|e| format!("ASAR metadata: {e}"))?.len();
+    let data_start = u64::from(header_size) + 8;
+    if 16 + u64::from(json_size) > data_start || data_start > file_size {
+        return Err("ASAR header extent is outside the file".into());
+    }
+    let read = |file: &mut File, size: u64, part: &str| -> Result<Vec<u8>, String> {
+        let size = usize::try_from(size).map_err(|_| format!("ASAR {part} size overflow"))?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|e| format!("ASAR {part} allocation: {e}"))?;
+        bytes.resize(size, 0);
+        file.read_exact(&mut bytes).map_err(|e| format!("ASAR {part} read: {e}"))?;
+        Ok(bytes)
+    };
+    let bytes = read(file, u64::from(json_size), "JSON")?;
+    let json = std::str::from_utf8(&bytes).map_err(|_| "ASAR header is not UTF-8")?;
+    let tree: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("ASAR header JSON: {e}"))?;
+    let mut node = &tree;
+    for part in rel_path.split('/') {
+        let files = node.get("files").and_then(serde_json::Value::as_object)
+            .ok_or("ASAR member parent is malformed")?;
+        let Some(found) = files.get(part) else { return Ok(None) };
+        node = found;
+    }
+    if node.get("files").is_some() || node.get("unpacked").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err("ASAR member payload is a directory or unpacked".into());
+    }
+    let size = node.get("size").and_then(serde_json::Value::as_u64).ok_or("ASAR member size is malformed")?;
+    let offset = node.get("offset").and_then(serde_json::Value::as_str)
+        .and_then(|value| value.parse::<u64>().ok()).ok_or("ASAR member offset is malformed")?;
+    let start = data_start.checked_add(offset).ok_or("ASAR member offset overflow")?;
+    let end = start.checked_add(size).ok_or("ASAR member extent overflow")?;
+    if end > file_size {
+        return Err("ASAR member extent is outside the file".into());
+    }
+    file.seek(SeekFrom::Start(start)).map_err(|e| format!("ASAR member seek: {e}"))?;
+    read(file, size, "member").map(Some)
+}
+
 fn extract_entry(
     file: &mut File,
     base_offset: u64,
@@ -159,6 +241,34 @@ mod tests {
         assert!(read_asar_entry(&asar, "dist/does-not-exist.js").is_none());
         // A directory node carries no payload.
         assert!(read_asar_entry(&asar, "dist").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_asar_distinguishes_missing_from_invalid() {
+        let root = env::temp_dir().join(format!("ag_checked_asar_{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let archive = root.join("fixture.asar");
+        let make_archive = |header: &[u8]| {
+            let mut bytes = vec![0; 16];
+            let length = u32::try_from(header.len()).unwrap();
+            bytes[4..8].copy_from_slice(&(length + 8).to_le_bytes());
+            bytes[12..16].copy_from_slice(&length.to_le_bytes());
+            bytes.extend_from_slice(header);
+            bytes.extend_from_slice(b"old");
+            fs::write(&archive, bytes).unwrap();
+        };
+        make_archive(br#"{"files":{"old.js":{"size":3,"offset":"0"}}}"#);
+        assert_eq!(read_asar_entry_checked(&archive, "old.js").unwrap().as_deref(), Some(&b"old"[..]));
+        assert_eq!(read_asar_entry_checked(&archive, "absent.js").unwrap(), None);
+        assert!(read_asar_entry_checked(&archive, "old.js/child").is_err());
+        assert!(read_asar_entry_checked(&root.join("absent.asar"), "old.js").is_err());
+        make_archive(br#"{"files":{"old.js":{"size":4,"offset":"0"}}}"#);
+        assert!(read_asar_entry_checked(&archive, "old.js").unwrap_err().contains("extent"));
+        fs::write(&archive, b"short").unwrap();
+        assert!(read_asar_entry_checked(&archive, "old.js").unwrap_err().contains("header read"));
+        fs::remove_file(&archive).unwrap();
+        fs::remove_dir(&root).unwrap();
     }
 
     #[test]

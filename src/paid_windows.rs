@@ -2340,7 +2340,7 @@ public static class Program {{
         };
         let ag_exe = PathBuf::from(r"C:\Apps\Antigravity\Antigravity.exe");
         let ls_path = PathBuf::from(r"C:\Apps\Antigravity\resources\bin\language_server.exe");
-        let agy_path = PathBuf::from(r"C:\Users\U\.gemini\bin\agy.exe");
+        let agy_path = PathBuf::from(r"C:\FixtureProfiles\fixture_user\.gemini\bin\agy.exe");
 
         // Electron Antigravity.exe without AG_LS_PROXY does NOT trigger restart;
         // Desktop with FREE port 53129 does NOT need restart; language_server.exe with no AG_LS_PROXY DOES.
@@ -2356,7 +2356,7 @@ public static class Program {{
                 make_block(&["AG_LS_PROXY=http://127.0.0.1:53129"]),
             ),
         ];
-        let local = PathBuf::from(r"C:\Users\U\AppData\Local");
+        let local = PathBuf::from(r"C:\FixtureProfiles\fixture_user\AppData\Local");
         assert!(apps_needing_restart_from(
             &[PaidApp::AntigravityDesktop],
             &procs_free,
@@ -2404,10 +2404,10 @@ public static class Program {{
         );
 
         let codex_daemon = PathBuf::from(
-            r"C:\Users\U\.codex\packages\app-server-daemon\releases\0.173.0\bin\codex.exe",
+            r"C:\FixtureProfiles\fixture_user\.codex\packages\app-server-daemon\releases\0.173.0\bin\codex.exe",
         );
         let codex_temp = PathBuf::from(
-            r"C:\Users\U\AppData\Local\Temp\unlocker-codex-network-4gym4ll7\Local\Programs\OpenAI\Codex\bin\codex.exe",
+            r"C:\FixtureProfiles\fixture_user\AppData\Local\Temp\unlocker-codex-network-4gym4ll7\Local\Programs\OpenAI\Codex\bin\codex.exe",
         );
         let codex_cli = local.join(r"Programs\OpenAI\Codex\bin\codex.exe");
         let procs_daemon_and_temp = vec![

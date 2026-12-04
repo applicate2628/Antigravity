@@ -1479,6 +1479,8 @@ mod tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            #[cfg(windows)]
+            wsl: Default::default(),
             relay_egress: None,
         };
         s.installs.push(crate::ops::InstallRow {
@@ -1667,6 +1669,8 @@ mod tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            #[cfg(windows)]
+            wsl: Default::default(),
             relay_egress: None,
         };
         let now = crate::gate::now_unix();

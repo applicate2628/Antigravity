@@ -154,6 +154,8 @@ fn run() {
     let mut shortcut_armed = false;
     #[cfg(windows)]
     let mut shortcut_retry_at: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut vendor_states = HashMap::new();
 
     loop {
         // An update being installed is the one moment a poll every two seconds
@@ -181,6 +183,8 @@ fn run() {
                 installs = discover();
                 updaters = updater_dirs();
             }
+            #[cfg(windows)]
+            inspect_vendor_updates(&installs, &mut vendor_states, updater_active, auto_patch_wanted);
             if !updater_active && auto_patch_wanted {
                 for inst in &installs {
                     for target in targets(inst) {
@@ -224,6 +228,8 @@ fn run() {
         // update and put the patch straight back (G38). Not `client_patch`
         // either - that is false on every machine that has not patched *yet*,
         // which is the fresh install this is also for (D27).
+        #[cfg(windows)]
+        inspect_vendor_updates(&installs, &mut vendor_states, updater_active, auto_patch_wanted);
         if auto_patch_wanted {
             for inst in &installs {
                 for target in targets(inst) {
@@ -246,6 +252,87 @@ fn run() {
     }
 }
 
+#[cfg(windows)]
+type VendorStamp = (u64, SystemTime);
+
+#[cfg(windows)]
+#[derive(Default)]
+struct VendorWatchState {
+    pending: Option<VendorStamp>,
+    handled: Option<VendorStamp>,
+    retry_after: Option<Instant>,
+}
+
+#[cfg(windows)]
+fn inspect_vendor_updates(installs: &[PathBuf], states: &mut HashMap<PathBuf, VendorWatchState>,
+    updater_active: bool, auto_patch_wanted: bool) {
+    let settings = (!updater_active && auto_patch_wanted).then(crate::settings::routing_snapshot);
+    // The standalone process has no close token. The runtime persists Pending
+    // before native mutation so an interrupted update remains explicitly recoverable.
+    let cancellation = std::sync::atomic::AtomicBool::new(false);
+    inspect_vendor_updates_with(installs, states, settings.as_ref(), Instant::now(), wsl_updater_busy,
+        |root| stat(&root.join("resources").join("app.asar")),
+        |root, settings| {
+            let result = crate::wsl_runtime::automatic_vendor_update(root, settings, &cancellation);
+            match &result {
+                Ok(true) => log("WSL Desktop hook update received"),
+                Ok(false) => {}
+                Err(error) => log(&format!("WSL Desktop update deferred: {}",
+                    mask_path(error).replace(char::is_control, " "))),
+            }
+            result
+        });
+}
+
+#[cfg(windows)]
+fn reset_vendor_stability(states: &mut HashMap<PathBuf, VendorWatchState>) {
+    for state in states.values_mut() { state.pending = None; }
+}
+
+#[cfg(windows)]
+fn inspect_vendor_updates_with(installs: &[PathBuf], states: &mut HashMap<PathBuf, VendorWatchState>,
+    settings: Option<&crate::settings::Settings>, now: Instant,
+    mut updater_busy: impl FnMut() -> std::io::Result<bool>,
+    mut observe: impl FnMut(&Path) -> Option<VendorStamp>,
+    mut update: impl FnMut(&Path, &crate::settings::Settings) -> Result<bool, String>) {
+    states.retain(|root, _| installs.contains(root));
+    let Some(settings) = settings.filter(|settings|
+        crate::wsl_runtime::automatic_vendor_update_wanted(settings) && matches!(updater_busy(), Ok(false))) else {
+        reset_vendor_stability(states);
+        return;
+    };
+    // A file stamp only schedules receiving. Only the WSL runtime can
+    // establish a previously enrolled replacement and authorize a write.
+    for root in installs {
+        let Some(current) = observe(root) else {
+            if let Some(state) = states.get_mut(root) { state.pending = None; }
+            continue;
+        };
+        let state = states.entry(root.clone()).or_default();
+        if state.handled == Some(current) {
+            state.pending = None;
+            continue;
+        }
+        if state.retry_after.is_some_and(|until| now < until) { continue; }
+        if state.pending != Some(current) {
+            state.pending = Some(current);
+            continue;
+        }
+        state.pending = None;
+        if !matches!(updater_busy(), Ok(false)) {
+            reset_vendor_stability(states);
+            return;
+        }
+        match update(root, settings) {
+            Ok(_) => {
+                state.retry_after = None;
+                state.handled = Some(current);
+            }
+            Err(_) => state.retry_after = Some(now + POLL),
+        }
+    }
+}
+
 /// Poll interval while an update is staged, and how long that lasts after the
 /// staged installer is gone. Re-discovery stays at about nine seconds.
 const FAST_POLL: Duration = Duration::from_millis(150);
@@ -257,19 +344,26 @@ const FAST_REDISCOVER_EVERY: u32 = 60;
 /// -updater, `antigravity-updater\pending\Antigravity-x64.exe`). Filesystem
 /// checks only.
 pub(crate) fn updater_dirs() -> Vec<PathBuf> {
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
-        return Vec::new();
-    };
-    let Ok(rd) = fs::read_dir(PathBuf::from(base)) else {
-        return Vec::new();
-    };
-    rd.flatten()
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().to_lowercase();
-            n.contains("antigravity") && n.ends_with("-updater")
-        })
-        .map(|e| e.path().join("pending"))
-        .collect()
+    updater_dir_entries().map(|entries| entries.flatten().collect()).unwrap_or_default()
+}
+
+fn updater_dir_entries() -> std::io::Result<impl Iterator<Item = std::io::Result<PathBuf>>> {
+    let base = std::env::var_os("LOCALAPPDATA").ok_or_else(||
+        std::io::Error::new(std::io::ErrorKind::NotFound, "LOCALAPPDATA is unavailable"))?;
+    Ok(fs::read_dir(PathBuf::from(base))?.filter_map(|entry| match entry {
+        Ok(entry) => {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            (name.contains("antigravity") && name.ends_with("-updater"))
+                .then(|| Ok(entry.path().join("pending")))
+        }
+        Err(error) => Some(Err(error)),
+    }))
+}
+
+#[cfg(windows)]
+pub(crate) fn wsl_updater_busy() -> std::io::Result<bool> {
+    let dirs = updater_dir_entries()?.collect::<std::io::Result<Vec<_>>>()?;
+    crate::launch_guard::updater_busy(&dirs)
 }
 
 fn updater_busy(dirs: &[PathBuf]) -> bool {
@@ -365,6 +459,10 @@ fn reopen_app(st: &mut FileState) {
 
 /// One file, one poll.
 fn inspect(target: &Path, st: &mut FileState) {
+    inspect_with(target, st, |target| repatch(target, #[cfg(windows)] true));
+}
+
+fn inspect_with(target: &Path, st: &mut FileState, patch: impl FnOnce(&Path) -> RepatchOutcome) {
     let Some(cur) = stat(target) else {
         // Gone for the moment - an update may be swapping it. Try again next
         // poll; do not clear what we knew.
@@ -407,7 +505,7 @@ fn inspect(target: &Path, st: &mut FileState) {
         st.pending = None;
     }
 
-    match repatch(target) {
+    match patch(target) {
         RepatchOutcome::AlreadyPatched => {
             // Our own past write, or an install menu 1 just handled. Record the
             // current shape and stay quiet.
@@ -439,6 +537,11 @@ fn inspect(target: &Path, st: &mut FileState) {
             st.deferred_until = None;
             st.handled = Some(cur);
             reopen_app(st);
+        }
+        #[cfg(windows)]
+        RepatchOutcome::SkippedDisabled => {
+            // A later enable retries through ordinary file settling.
+            st.desktop_waiting_unlock = None;
         }
         RepatchOutcome::Deferred(e) => {
             log(&format!("patch deferred: {} - {}", show(target), e));
@@ -526,10 +629,14 @@ fn inspect(target: &Path, st: &mut FileState) {
 
 /// Picks the right patch for a target by kind: the IDE's `main.js` gets the JS
 /// patch, everything else is a native binary.
-fn repatch(target: &Path) -> RepatchOutcome {
+fn repatch(target: &Path, #[cfg(windows)] automatic: bool) -> RepatchOutcome {
     if target.extension().and_then(|e| e.to_str()) == Some("js") {
         patch_ide::repatch_ide_js(target)
     } else {
+        #[cfg(windows)]
+        if automatic {
+            return patch_binary::repatch_automatically(target, !is_windows_desktop_image(target));
+        }
         #[cfg(windows)]
         if is_windows_desktop_image(target) {
             return patch_binary::repatch_before_launch(target);
@@ -576,7 +683,7 @@ pub fn patch_now(inst: &Path) -> Vec<(PathBuf, RepatchOutcome)> {
     targets(inst)
         .into_iter()
         .map(|target| {
-            let outcome = repatch(&target);
+            let outcome = repatch(&target, #[cfg(windows)] false);
             if let RepatchOutcome::Repatched(n) = &outcome {
                 log(&format!(
                     "patched from the window: {} ({})",
@@ -644,6 +751,147 @@ pub(crate) fn log(line: &str) {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    fn vendor_watch_settings() -> crate::settings::Settings {
+        let mut settings = crate::settings::Settings::default();
+        settings.auto_patch = true;
+        settings.patch_declined = false;
+        settings.client_patch = true;
+        settings.wsl = Some(crate::wsl_api::WslPreferences { enabled: true, distros: vec!["fixture".into()] });
+        settings
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_vendor_watch_requires_consecutive_archive_observations_in_both_poll_cadences() {
+        let settings = vendor_watch_settings();
+        let root = PathBuf::from("fixture-desktop");
+        let installs = [root.clone()];
+        let now = Instant::now();
+
+        for cadence in [FAST_POLL, POLL] {
+            for sequence in [
+                [(10, false, 0), (20, false, 0), (20, false, 1), (20, false, 1)],
+                [(20, false, 0), (20, true, 0), (20, false, 0), (20, false, 1)],
+            ] {
+                let mut states = HashMap::new();
+                let mut calls = 0;
+                for (tick, (length, updater_active, expected)) in sequence.into_iter().enumerate() {
+                    inspect_vendor_updates_with(&installs, &mut states, Some(&settings),
+                        now + cadence * tick as u32, || Ok(updater_active),
+                        |received| {
+                            assert!(!updater_active);
+                            assert_eq!(received, root.as_path());
+                            Some((length, std::time::UNIX_EPOCH))
+                        },
+                        |received, _| {
+                            assert_eq!(received, root.as_path());
+                            calls += 1;
+                            Ok(true)
+                        });
+                    assert_eq!(calls, expected, "{cadence:?}, step={tick}");
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_vendor_watch_keeps_roots_independent_and_skips_disabled_intent() {
+        let mut settings = vendor_watch_settings();
+        let installs = [PathBuf::from("first-fixture"), PathBuf::from("second-fixture")];
+        let stamp = (10, std::time::UNIX_EPOCH);
+        let now = Instant::now();
+        let mut states = HashMap::new();
+        inspect_vendor_updates_with(&installs[..1], &mut states, Some(&settings), now, || Ok(false),
+            |_| Some(stamp), |_, _| panic!("the first observation admitted a write"));
+        let mut handled = Vec::new();
+        inspect_vendor_updates_with(&installs, &mut states, Some(&settings), now + POLL, || Ok(false),
+            |_| Some(stamp), |root, _| { handled.push(root.to_owned()); Ok(true) });
+        assert_eq!(handled.as_slice(), &installs[..1]);
+
+        for (auto_patch, declined, wsl_enabled) in [(false, false, true), (true, true, true), (true, false, false)] {
+            settings.auto_patch = auto_patch;
+            settings.patch_declined = declined;
+            settings.wsl.as_mut().unwrap().enabled = wsl_enabled;
+            inspect_vendor_updates_with(&installs, &mut states, Some(&settings), now + POLL * 2,
+                || panic!("disabled intent checked updater"),
+                |_| panic!("disabled intent admitted observation"), |_, _| panic!("disabled intent admitted a write"));
+        }
+        settings.wsl.as_mut().unwrap().enabled = true;
+        inspect_vendor_updates_with(&installs, &mut states, Some(&settings), now + POLL * 3, || Ok(false),
+            |_| Some(stamp), |_, _| panic!("stability survived disabled intent"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_vendor_watch_restarts_confirmation_after_root_absence_or_updater_error() {
+        let settings = vendor_watch_settings();
+        let installs = [PathBuf::from("fixture-desktop")];
+        let stamp = (10, std::time::UNIX_EPOCH);
+        let now = Instant::now();
+        for interruption in [
+            (false, Ok(false)),
+            (true, Err(std::io::Error::other("fixture updater directory enumeration failed"))),
+        ] {
+            let mut states = HashMap::new();
+            let mut calls = 0;
+            let sequence = [(true, Ok(false)), interruption, (true, Ok(false)), (true, Ok(false))];
+            for (tick, (present, updater)) in sequence.into_iter().enumerate() {
+                let roots: &[PathBuf] = if present { &installs } else { &[] };
+                let may_observe = present && matches!(&updater, Ok(false));
+                let mut updater = Some(updater);
+                inspect_vendor_updates_with(roots, &mut states, Some(&settings),
+                    now + POLL * tick as u32, || updater.take().unwrap_or(Ok(false)),
+                    |_| { assert!(may_observe); Some(stamp) },
+                    |_, _| { calls += 1; Ok(true) });
+                assert_eq!(calls, usize::from(tick == 3), "step {tick}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_vendor_watch_rechecks_updater_between_ready_roots() {
+        let settings = vendor_watch_settings();
+        let installs = [PathBuf::from("first-fixture"), PathBuf::from("second-fixture")];
+        let stamp = (10, std::time::UNIX_EPOCH);
+        let now = Instant::now();
+        for interruption in [
+            Ok(true),
+            Err(std::io::Error::other("fixture updater observation failed")),
+        ] {
+            let mut states = HashMap::new();
+            inspect_vendor_updates_with(&installs, &mut states, Some(&settings), now, || Ok(false),
+                |_| Some(stamp), |_, _| panic!("the first observation admitted a write"));
+
+            let handled = std::cell::RefCell::new(Vec::new());
+            let mut interruption = Some(interruption);
+            inspect_vendor_updates_with(&installs, &mut states, Some(&settings), now + POLL,
+                || {
+                    if handled.borrow().is_empty() { Ok(false) }
+                    else { interruption.take().expect("single updater check for the second root") }
+                },
+                |_| Some(stamp),
+                |root, _| { handled.borrow_mut().push(root.to_owned()); Ok(true) });
+            assert!(interruption.is_none());
+            assert_eq!(handled.borrow().as_slice(), &installs[..1]);
+
+            inspect_vendor_updates_with(&installs, &mut states, Some(&settings), now + POLL * 2,
+                || Ok(false), |_| Some(stamp), |_, _| panic!("stability survived updater interruption"));
+            inspect_vendor_updates_with(&installs, &mut states, Some(&settings), now + POLL * 3,
+                || Ok(false), |_| Some(stamp),
+                |root, _| { handled.borrow_mut().push(root.to_owned()); Ok(true) });
+            assert_eq!(handled.into_inner().as_slice(), installs.as_slice());
+        }
+    }
+
+    // The settle/lock tests exercise the watchdog state machine on their files,
+    // without making their outcome depend on the machine's auto-patch intent.
+    fn inspect_test_target(target: &Path, state: &mut FileState) {
+        inspect_with(target, state, |target| repatch(target, #[cfg(windows)] false));
+    }
+
     /// The settle rule: a change is acted on only after the same (len, mtime)
     /// is seen twice, so a file still being written is never touched.
     #[test]
@@ -710,7 +958,7 @@ mod tests {
         let mut st = FileState::default();
 
         // First poll: only notes the change, never touches the file.
-        inspect(&agy, &mut st);
+        inspect_test_target(&agy, &mut st);
         assert_eq!(
             fs::read(&agy).unwrap(),
             b"header..ineligible..tail",
@@ -718,14 +966,14 @@ mod tests {
         );
 
         // Second poll, same bytes: now it settles and re-patches.
-        inspect(&agy, &mut st);
+        inspect_test_target(&agy, &mut st);
         assert_eq!(fs::read(&agy).unwrap(), b"header..inexigible..tail");
         assert!(st.handled.is_some(), "the patched version is recorded");
 
         // Third poll: already patched, nothing changes and nothing is recorded
         // anew.
         let before = st.handled;
-        inspect(&agy, &mut st);
+        inspect_test_target(&agy, &mut st);
         assert_eq!(fs::read(&agy).unwrap(), b"header..inexigible..tail");
         assert_eq!(st.handled, before);
 
@@ -743,8 +991,8 @@ mod tests {
         fs::write(&agy, contents).unwrap();
 
         let mut st = FileState::default();
-        inspect(&agy, &mut st); // settle
-        inspect(&agy, &mut st); // act
+        inspect_test_target(&agy, &mut st); // settle
+        inspect_test_target(&agy, &mut st); // act
         assert_eq!(fs::read(&agy).unwrap(), contents, "must be left untouched");
         assert!(st.handled.is_some(), "and not re-attempted every poll");
 
@@ -769,8 +1017,8 @@ mod tests {
             .open(&ls)
             .unwrap();
 
-        inspect(&ls, &mut st);
-        inspect(&ls, &mut st);
+        inspect_test_target(&ls, &mut st);
+        inspect_test_target(&ls, &mut st);
         assert_eq!(
             fs::read(&ls).unwrap(),
             b"header..ineligible..https_proxy..tail"
@@ -778,14 +1026,14 @@ mod tests {
         assert!(st.desktop_waiting_unlock.is_some());
         assert!(st.deferred_until.is_none());
 
-        inspect(&ls, &mut st);
+        inspect_test_target(&ls, &mut st);
         assert_eq!(
             fs::read(&ls).unwrap(),
             b"header..ineligible..https_proxy..tail"
         );
 
         drop(holder);
-        inspect(&ls, &mut st);
+        inspect_test_target(&ls, &mut st);
         assert_eq!(
             fs::read(&ls).unwrap(),
             b"header..inexigible..AG_LS_PROXY..tail"
@@ -794,5 +1042,149 @@ mod tests {
         assert!(st.handled.is_some());
 
         fs::remove_dir_all(&inst).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an unused ag-watchdog-patch-race-* path in both AG_WATCHDOG_PATCH_RACE_ROOT and LOCALAPPDATA for this test process"]
+    fn watchdog_waiting_on_patch_lock_rechecks_decline_and_fresh_enable() {
+        use crate::settings::Settings;
+        use crate::windows_coordinator::windows_installation::{CheckedPath, PathKind, PathPurpose};
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const ORIGINAL: &[u8] = b"..ineligible..https_proxy..";
+        const PATCHED: &[u8] = b"..inexigible..AG_LS_PROXY..";
+        const ENABLED: &[u8] = br#"{"client_patch":true,"auto_patch":true,"patch_declined":false}"#;
+        const DECLINED: &[u8] = br#"{"client_patch":false,"auto_patch":true,"patch_declined":true}"#;
+        let root = PathBuf::from(std::env::var_os("AG_WATCHDOG_PATCH_RACE_ROOT")
+            .expect("explicit fixture root required"));
+        let local = std::env::var_os("LOCALAPPDATA").expect("isolated LOCALAPPDATA required");
+        assert_eq!(root.as_os_str(), local.as_os_str());
+        assert!(root.is_absolute() && root.file_name().is_some_and(|name| {
+            name.to_str().is_some_and(|name| name.starts_with("ag-watchdog-patch-race-"))
+        }));
+        let parent = CheckedPath::open(root.parent().expect("fixture parent"), PathKind::Directory, PathPurpose::Review)
+            .expect("checked fixture parent");
+        let product = root.join("AGUnlocker");
+        assert_eq!(crate::dns_forwarder::log_dir(), product);
+        fs::create_dir(&root).expect("fixture root must not already exist");
+        let checked = CheckedPath::open(&root, PathKind::Directory, PathPurpose::Review)
+            .expect("new fixture identity");
+        parent.recheck().unwrap();
+        fs::create_dir(&product).unwrap();
+        let settings = product.join("settings.json");
+        let staged = product.join("decline.json");
+        let server = root.join("language_server.exe");
+        assert!(is_windows_desktop_image(&server));
+        fs::write(&settings, ENABLED).unwrap();
+        fs::write(&server, PATCHED).unwrap();
+        let original_shape = stat(&server).expect("initial synthetic file shape");
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let mut declined_state = std::thread::scope(|scope| {
+            let (worker, rollback) = patch_binary::with_patch_lock_for_test(&server, || {
+                let server = &server;
+                let worker = scope.spawn(move || {
+                    assert_eq!(Settings::confirmed_auto_patch_wanted(), Ok(true));
+                    let mut state = FileState::default();
+                    inspect(server, &mut state);
+                    patch_binary::observe_patch_lock_for_test(server, ready_tx).unwrap();
+                    inspect(server, &mut state);
+                    state
+                });
+                let rollback = (|| -> Result<(), Box<dyn std::error::Error>> {
+                    if !ready_rx.recv_timeout(Duration::from_secs(5))? {
+                        return Err("watchdog did not see the held PatchLock".into());
+                    }
+                    let mut frame = fs::File::create_new(&staged)?;
+                    frame.write_all(DECLINED)?;
+                    frame.sync_all()?;
+                    drop(frame);
+                    fs::rename(&staged, &settings)?;
+                    assert_eq!(Settings::confirmed_auto_patch_wanted(), Ok(false));
+                    fs::write(server, ORIGINAL)?;
+                    fs::File::options().write(true).open(server)?.set_modified(original_shape.1)?;
+                    Ok(())
+                })();
+                (worker, rollback)
+            }).unwrap();
+            let inspected = worker.join().expect("watchdog worker joined");
+            rollback.expect("write synthetic decline and restore bytes");
+            inspected
+        });
+
+        checked.recheck().unwrap();
+        let declined_bytes = fs::read(&server).unwrap();
+        let before_reenable = declined_state.clone();
+        assert_eq!(stat(&server), Some(original_shape));
+        if let Some((shape, _)) = before_reenable.deferred_until {
+            assert_eq!(shape, original_shape);
+        }
+        fs::write(&settings, ENABLED).unwrap();
+        inspect(&server, &mut declined_state);
+        inspect(&server, &mut declined_state);
+        let reinspected_at = Instant::now();
+        let reenabled_bytes = fs::read(&server).unwrap();
+        let reenabled_shape = stat(&server);
+
+        let fresh = root.join("fresh");
+        fs::create_dir(&fresh).unwrap();
+        let fresh_server = fresh.join("language_server.exe");
+        assert!(is_windows_desktop_image(&fresh_server));
+        fs::write(&fresh_server, ORIGINAL).unwrap();
+        let mut enabled_state = FileState::default();
+        inspect(&fresh_server, &mut enabled_state);
+        inspect(&fresh_server, &mut enabled_state);
+
+        let locked = root.join("awaiting-unlock");
+        fs::create_dir(&locked).unwrap();
+        let locked_server = locked.join("language_server.exe");
+        assert!(is_windows_desktop_image(&locked_server));
+        fs::write(&locked_server, ORIGINAL).unwrap();
+        let locked_shape = stat(&locked_server).expect("synthetic locked file shape");
+        let mut locked_state = FileState::default();
+        {
+            let _holder = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&locked_server)
+                .unwrap();
+            inspect(&locked_server, &mut locked_state);
+            inspect(&locked_server, &mut locked_state);
+            assert_eq!(locked_state.desktop_waiting_unlock, Some(locked_shape));
+            assert!(locked_state.deferred_until.is_none());
+        }
+        fs::write(&settings, DECLINED).unwrap();
+        assert_eq!(Settings::confirmed_auto_patch_wanted(), Ok(false));
+        assert_eq!(stat(&locked_server), Some(locked_shape));
+        assert!(!patch_binary::is_image_locked(&locked_server), "synthetic Desktop file must be unlocked before the final poll");
+        inspect(&locked_server, &mut locked_state);
+
+        checked.recheck().unwrap();
+        let enabled_bytes = fs::read(&fresh_server).unwrap();
+        let enabled_shape = stat(&fresh_server);
+        let locked_bytes = fs::read(&locked_server).unwrap();
+        drop(checked);
+        drop(parent);
+
+        assert_eq!(declined_bytes, ORIGINAL);
+        assert!(before_reenable.handled.is_none());
+        assert!(before_reenable.desktop_waiting_unlock.is_none());
+        assert!(before_reenable.blocked == 0 && before_reenable.reopen.is_none());
+        assert_eq!(enabled_bytes, PATCHED);
+        assert_eq!(enabled_state.handled, enabled_shape);
+        assert!(enabled_state.handled.is_some() && enabled_state.deferred_until.is_none());
+        if let Some((_, until)) = before_reenable.deferred_until {
+            assert!(until > reinspected_at, "the two retry polls must happen before the original deferral expires");
+        }
+        assert_eq!(reenabled_bytes, PATCHED, "re-enabling should retry the same file without the previous deferral");
+        assert_eq!(declined_state.handled, reenabled_shape);
+        assert!(before_reenable.deferred_until.is_none(), "confirmed decline must not schedule a retry delay");
+        assert_eq!(locked_bytes, ORIGINAL);
+        assert!(locked_state.handled.is_none() && locked_state.deferred_until.is_none());
+        assert!(locked_state.blocked == 0 && locked_state.reopen.is_none());
+        assert!(locked_state.desktop_waiting_unlock.is_none(),
+            "confirmed decline after unlock must retire the Desktop unlock marker");
+        // Retain the fixture for the caller's trash disposition.
     }
 }

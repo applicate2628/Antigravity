@@ -3,6 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
+use std::ops::ControlFlow;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,10 +11,8 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::System::Threading::*;
 
 pub const FLAG: &str = "--desktop-launch";
@@ -179,6 +178,18 @@ fn patch_on_shortcut_launch(
     stamp_path: &Path,
     has_updated: bool,
 ) -> Result<(), String> {
+    patch_on_shortcut_launch_with(server, dirs, stamp_path, has_updated, |target| {
+        crate::patch_binary::repatch_automatically(target, false)
+    })
+}
+
+fn patch_on_shortcut_launch_with(
+    server: &Path,
+    dirs: &[PathBuf],
+    stamp_path: &Path,
+    has_updated: bool,
+    patch: impl FnOnce(&Path) -> crate::patch_binary::RepatchOutcome,
+) -> Result<(), String> {
     if !has_updated {
         if crate::patch_binary::is_image_locked(server) {
             return Ok(());
@@ -187,7 +198,7 @@ fn patch_on_shortcut_launch(
             return Ok(());
         }
     }
-    patch_after_update(server, dirs)?;
+    patch_after_update(server, dirs, patch)?;
     write_stamp(stamp_path, server);
     Ok(())
 }
@@ -199,8 +210,12 @@ fn is_desktop_exe(path: &Path) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case("Antigravity.exe"))
 }
 
-fn patch_after_update(server: &Path, dirs: &[PathBuf]) -> Result<(), String> {
-    use crate::patch_binary::{self, RepatchOutcome::*};
+fn patch_after_update(
+    server: &Path,
+    dirs: &[PathBuf],
+    patch: impl FnOnce(&Path) -> crate::patch_binary::RepatchOutcome,
+) -> Result<(), String> {
+    use crate::patch_binary::RepatchOutcome::*;
     let deadline = Instant::now() + Duration::from_secs(8);
     while updater_busy(dirs).map_err(|e| format!("could not check installer: {e}"))? {
         if Instant::now() >= deadline {
@@ -208,13 +223,14 @@ fn patch_after_update(server: &Path, dirs: &[PathBuf]) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    match patch_binary::repatch_before_launch(server) {
+    match patch(server) {
         Repatched(n) => {
             crate::watchdog::log(&format!("Desktop launch after update: patched ({n})"));
             Ok(())
         }
         AlreadyPatched => Ok(()),
         SignatureMissing => Err("language server signature not recognized".into()),
+        SkippedDisabled => Err(crate::patch_binary::AUTOMATIC_PATCH_DISABLED_MESSAGE.into()),
         Deferred(e) | Failed(e) => Err(e),
     }
 }
@@ -253,49 +269,26 @@ pub(crate) fn updater_busy(dirs: &[PathBuf]) -> io::Result<bool> {
     if installers.is_empty() {
         return Ok(false);
     }
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    let snapshot = Handle(snapshot);
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of_val(&entry) as u32;
-    if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    loop {
-        let name = OsString::from_wide(
-            entry
-                .szExeFile
-                .split(|c| *c == 0)
-                .next()
-                .unwrap_or_default(),
-        );
+    let found = crate::background::visit_process_image_entries(|entry| {
         if installers.iter().any(|path| {
             path.file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+                .is_some_and(|n| n.eq_ignore_ascii_case(&entry.leaf))
         }) {
-            match process_image(entry.th32ProcessID) {
+            match process_image(entry.pid) {
                 Ok(Some(image))
                     if installers
                         .iter()
                         .any(|path| path.as_os_str().eq_ignore_ascii_case(&image)) =>
                 {
-                    return Ok(true)
+                    return Ok(ControlFlow::Break(()));
                 }
                 Ok(_) => {}
                 Err(e) => return Err(e),
             }
         }
-        if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
-            let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
-                Ok(false)
-            } else {
-                Err(error)
-            };
-        }
-    }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(matches!(found, ControlFlow::Break(())))
 }
 
 fn process_image(pid: u32) -> io::Result<Option<OsString>> {
@@ -563,7 +556,11 @@ if ($link.TargetPath -ne $app -or $link.Arguments -or $link.WorkingDirectory -ne
             .unwrap();
         assert!(updater_busy(std::slice::from_ref(&pending)).unwrap());
         std::thread::scope(|scope| {
-            let patch = scope.spawn(|| patch_after_update(&server, std::slice::from_ref(&pending)));
+            let patch = scope.spawn(|| patch_after_update(
+                &server,
+                std::slice::from_ref(&pending),
+                crate::patch_binary::repatch_before_launch,
+            ));
             std::thread::sleep(Duration::from_millis(150));
             let before_exit = fs::read(&server).unwrap();
             drop(child.stdin.take());
@@ -609,9 +606,12 @@ if ($link.TargetPath -ne $app -or $link.Arguments -or $link.WorkingDirectory -ne
         let server = dir.join("language_server.exe");
         let stamp = dir.join("desktop_patch_stamp.txt");
         let dirs: Vec<PathBuf> = Vec::new();
+        let patch = || patch_on_shortcut_launch_with(
+            &server, &dirs, &stamp, false, crate::patch_binary::repatch_before_launch,
+        );
 
         fs::write(&server, b"..ineligible..https_proxy..").unwrap();
-        patch_on_shortcut_launch(&server, &dirs, &stamp, false).unwrap();
+        patch().unwrap();
         assert_eq!(fs::read(&server).unwrap(), b"..inexigible..AG_LS_PROXY..");
         assert!(stamp_matches(&stamp, &server));
 
@@ -622,13 +622,13 @@ if ($link.TargetPath -ne $app -or $link.Arguments -or $link.WorkingDirectory -ne
                 .share_mode(1)
                 .open(&server)
                 .unwrap();
-            patch_on_shortcut_launch(&server, &dirs, &stamp, false).unwrap();
+            patch().unwrap();
         }
 
         // Replace with a newer build (different length) and launch without --updated.
         fs::write(&server, b"..new-build..ineligible..https_proxy..").unwrap();
         assert!(!stamp_matches(&stamp, &server));
-        patch_on_shortcut_launch(&server, &dirs, &stamp, false).unwrap();
+        patch().unwrap();
         assert_eq!(
             fs::read(&server).unwrap(),
             b"..new-build..inexigible..AG_LS_PROXY.."
@@ -636,5 +636,154 @@ if ($link.TargetPath -ne $app -or $link.Arguments -or $link.WorkingDirectory -ne
         assert!(stamp_matches(&stamp, &server));
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    fn shortcut_patch_fixture() -> (
+        PathBuf,
+        crate::windows_coordinator::windows_installation::CheckedPath,
+        crate::windows_coordinator::windows_installation::CheckedPath,
+    ) {
+        use crate::windows_coordinator::windows_installation::{CheckedPath, PathKind, PathPurpose};
+        let root = PathBuf::from(std::env::var_os("AG_SHORTCUT_PATCH_RACE_ROOT")
+            .expect("explicit fixture root required"));
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")
+            .expect("isolated LOCALAPPDATA required"));
+        assert_eq!(local.as_os_str(), root.as_os_str());
+        assert!(root.is_absolute() && root.file_name().is_some_and(|name| {
+            name.to_str().is_some_and(|name| name.starts_with("ag-shortcut-patch-race-"))
+        }));
+        let parent = CheckedPath::open(root.parent().expect("fixture parent"), PathKind::Directory, PathPurpose::Review)
+            .expect("checked fixture parent");
+        let product = root.join("AGUnlocker");
+        assert_eq!(crate::dns_forwarder::log_dir(), product);
+        // Never inspect an existing LOCALAPPDATA directory.
+        std::fs::create_dir(&root).expect("fixture root must not already exist");
+        let checked = CheckedPath::open(&root, PathKind::Directory, PathPurpose::Review)
+            .expect("new fixture identity");
+        (root, parent, checked)
+    }
+
+    #[test]
+    #[ignore = "requires an unused ag-shortcut-patch-race-* path in both AG_SHORTCUT_PATCH_RACE_ROOT and LOCALAPPDATA for this test process"]
+    fn shortcut_writer_waiting_on_patch_lock_honors_new_decline() {
+        use std::fs;
+        use std::io::Write;
+
+        let (root, parent, checked) = shortcut_patch_fixture();
+        let product = root.join("AGUnlocker");
+        let settings = product.join("settings.json");
+        let staged = product.join("decline.json");
+        let server = root.join("language_server.exe");
+        let stamp = root.join("desktop_patch_stamp.txt");
+        const ORIGINAL: &[u8] = b"..ineligible..https_proxy..";
+        const PATCHED: &[u8] = b"..inexigible..AG_LS_PROXY..";
+
+        let observed = (|| -> Result<_, Box<dyn std::error::Error>> {
+            parent.recheck()?;
+            fs::create_dir(&product)?;
+            fs::File::create_new(&settings)?
+                .write_all(br#"{"client_patch":true,"auto_patch":true,"patch_declined":false}"#)?;
+            fs::File::create_new(&server)?.write_all(PATCHED)?;
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let launch = std::thread::scope(|scope| -> Result<_, Box<dyn std::error::Error>> {
+                let (worker, rollback) = crate::patch_binary::with_patch_lock_for_test(&server, || {
+                    let server = &server;
+                    let stamp = &stamp;
+                    let worker = scope.spawn(move || {
+                        let wanted = crate::settings::Settings::load_confirmed()?.auto_patch_wanted();
+                        if !wanted {
+                            return Err("initial synthetic auto-patch intent was not enabled".into());
+                        }
+                        crate::patch_binary::observe_patch_lock_for_test(server, ready_tx)?;
+                        patch_on_shortcut_launch(server, &[], stamp, true)
+                    });
+                    let rollback = (|| -> Result<(), Box<dyn std::error::Error>> {
+                        if !ready_rx.recv_timeout(Duration::from_secs(5))? {
+                            return Err("shortcut writer did not see the held PatchLock".into());
+                        }
+                        let mut frame = fs::File::create_new(&staged)?;
+                        frame.write_all(br#"{"client_patch":false,"auto_patch":true,"patch_declined":true}"#)?;
+                        frame.sync_all()?;
+                        drop(frame);
+                        fs::rename(&staged, &settings)?;
+                        if crate::settings::Settings::load_confirmed()?.auto_patch_wanted() {
+                            return Err("synthetic decline was not received".into());
+                        }
+                        fs::write(server, ORIGINAL)?;
+                        Ok(())
+                    })();
+                    (worker, rollback)
+                })?;
+                // The same PatchLock owner releases before the worker is joined.
+                let launch = worker.join().map_err(|_| "shortcut writer panicked")?;
+                rollback?;
+                Ok(launch)
+            })?;
+            checked.recheck()?;
+            Ok((launch, fs::read(&server)?, stamp.try_exists()?))
+        })();
+
+        // Retain the fixture for the caller's trash disposition after RED or PASS.
+        drop(checked);
+        drop(parent);
+        let (launch, binary, stamped) = observed.expect("synthetic rollback and shortcut observation");
+        let declined = matches!(launch.as_ref(), Err(reason) if reason.as_str() == "automatic patch is no longer enabled");
+        assert!(
+            binary == ORIGINAL && !stamped && declined,
+            "queued shortcut writer did not honor the fresh decline (decline confirmed: {declined}, binary changed: {}, stamp written: {stamped})",
+            binary != ORIGINAL,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an unused ag-shortcut-patch-race-* path in both AG_SHORTCUT_PATCH_RACE_ROOT and LOCALAPPDATA for this test process"]
+    fn shortcut_checks_fresh_settings_and_manual_gui_patch_is_independent() {
+        use crate::patch_binary::RepatchOutcome;
+        use std::fs;
+
+        const ORIGINAL: &[u8] = b"..ineligible..https_proxy..";
+        const PATCHED: &[u8] = b"..inexigible..AG_LS_PROXY..";
+        let (root, parent, checked) = shortcut_patch_fixture();
+        let product = root.join("AGUnlocker");
+        let settings = product.join("settings.json");
+        let shortcut = root.join("shortcut");
+        let corrupt = root.join("unconfirmed");
+        let manual = root.join("manual");
+        fs::create_dir(&product).unwrap();
+        fs::create_dir(&shortcut).unwrap();
+        fs::create_dir(&corrupt).unwrap();
+        fs::create_dir_all(manual.join("resources").join("bin")).unwrap();
+
+        let server = shortcut.join("language_server.exe");
+        let stamp = shortcut.join("desktop_patch_stamp.txt");
+        fs::write(&settings, br#"{"client_patch":true,"auto_patch":true,"patch_declined":false}"#).unwrap();
+        fs::write(&server, ORIGINAL).unwrap();
+        patch_on_shortcut_launch(&server, &[], &stamp, true).unwrap();
+        assert_eq!(fs::read(&server).unwrap(), PATCHED);
+        assert!(stamp_matches(&stamp, &server));
+
+        let server = corrupt.join("language_server.exe");
+        let stamp = corrupt.join("desktop_patch_stamp.txt");
+        fs::write(&settings, b"{").unwrap();
+        fs::write(&server, ORIGINAL).unwrap();
+        assert_eq!(
+            patch_on_shortcut_launch(&server, &[], &stamp, true).unwrap_err(),
+            "automatic patch deferred: settings content is invalid",
+        );
+        assert_eq!(fs::read(&server).unwrap(), ORIGINAL);
+        assert!(!stamp.try_exists().unwrap());
+
+        let server = manual.join("resources").join("bin").join("language_server.exe");
+        fs::write(&settings, br#"{"client_patch":false,"auto_patch":true,"patch_declined":true}"#).unwrap();
+        assert!(!crate::settings::Settings::load_confirmed().unwrap().auto_patch_wanted());
+        fs::write(&server, ORIGINAL).unwrap();
+        assert_eq!(
+            crate::watchdog::patch_now(&manual),
+            vec![(server.clone(), RepatchOutcome::Repatched(1))],
+        );
+        assert_eq!(fs::read(&server).unwrap(), PATCHED);
+        checked.recheck().unwrap();
+        drop(checked);
+        drop(parent);
     }
 }
