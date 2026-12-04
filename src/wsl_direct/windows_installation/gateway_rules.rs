@@ -436,6 +436,24 @@ pub(super) struct VendorRetirementPlan {
     plans: Vec<RulePlan>,
     #[serde(default, skip_serializing_if = "VendorRetirementAdmission::is_exact")]
     admission: VendorRetirementAdmission,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    already_absent: Vec<VendorRuleAbsence>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VendorRuleAbsence {
+    scope: GatewayRuleScope,
+    name: String,
+    receipt: EvidenceRef,
+    observation: GatewayRuleInspection,
+}
+
+impl VendorRetirementPlan {
+    fn final_checks(&self) -> impl Iterator<Item = (&GatewayRuleScope, &str)> {
+        self.plans.iter().map(|plan| (&plan.scope, plan.name.as_str()))
+            .chain(self.already_absent.iter().map(|observed| (&observed.scope, observed.name.as_str())))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -528,12 +546,31 @@ pub(super) struct VendorRetirementStep {
 
 pub(super) fn plan_vendor_retirement(
     authority: &Authority,
-    mut runner: Option<&mut dyn GatewayRuleRunner>,
+    runner: Option<&mut dyn GatewayRuleRunner>,
     selection: Option<&GatewayRetirementSelectionV1>,
     cancel: &AtomicBool,
 ) -> GatewayResult<VendorRetirementPlan> {
+    plan_vendor_retirement_inner(authority, runner, selection, cancel, false)
+}
+
+pub(super) fn plan_vendor_deactivation_retirement(
+    authority: &Authority,
+    runner: Option<&mut dyn GatewayRuleRunner>,
+    cancel: &AtomicBool,
+) -> GatewayResult<VendorRetirementPlan> {
+    plan_vendor_retirement_inner(authority, runner, None, cancel, true)
+}
+
+fn plan_vendor_retirement_inner(
+    authority: &Authority,
+    mut runner: Option<&mut dyn GatewayRuleRunner>,
+    selection: Option<&GatewayRetirementSelectionV1>,
+    cancel: &AtomicBool,
+    allow_absent: bool,
+) -> GatewayResult<VendorRetirementPlan> {
     let deployment = authority.current.runtime_deployment.received()?;
     let mut plans = Vec::new();
+    let mut already_absent = Vec::new();
     for value in deployment.gateway_rules.as_deref().unwrap_or(&[]) {
         let receipt = receive_receipt(&authority.slot, &deployment.host, value)?;
         if receipt.ownership != RuleCustody::CreatedByOperation { continue; }
@@ -541,18 +578,41 @@ pub(super) fn plan_vendor_retirement(
         let active_runner = runner.as_deref_mut().ok_or_else(|| GatewayRuleError::MissingConfiguration(
             "gateway runner required to retire owned prior-host rules".into()))?;
         let inspection = inspect_owned(active_runner, &receipt.scope, &receipt.actual_name, cancel)?;
+        if allow_absent && inspection.persistent.is_empty() && inspection.active.is_empty() {
+            receive_historical_environment(&receipt.scope, &inspection)?;
+            already_absent.push(VendorRuleAbsence {
+                scope: receipt.scope, name: receipt.actual_name, receipt: value.clone(), observation: inspection,
+            });
+            continue;
+        }
         receive_vendor_pair(&receipt, value, &inspection, selection)?;
         if !inspection.administrator { return Err(GatewayRuleError::NeedsElevation); }
         plans.push(RulePlan { scope: receipt.scope, name: receipt.actual_name, action: RuleAction::Remove,
             receipt: Some(value.clone()), observation: Some(inspection) });
     }
     let admission = match selection { Some(selection) => VendorRetirementAdmission::AcknowledgedInterfaceAliases { selection: selection.clone() }, None => VendorRetirementAdmission::ExactReceipt {} };
-    let plan = VendorRetirementPlan { plans, admission };
-    validate_vendor_retirement(&authority.slot, deployment, &plan)?;
+    let plan = VendorRetirementPlan { plans, admission, already_absent };
+    validate_vendor_retirement_coverage(&authority.slot, deployment, &plan)?;
     Ok(plan)
 }
 
 pub(super) fn validate_vendor_retirement(slot: &CheckedPath, old: &RuntimeDeployment,
+    plan: &VendorRetirementPlan) -> Result<()> {
+    if !plan.already_absent.is_empty() {
+        return Err("RecoveryRequired: an Apply retirement cannot accept pre-existing rule absence".into());
+    }
+    validate_vendor_retirement_coverage(slot, old, plan)
+}
+
+pub(super) fn validate_vendor_deactivation_retirement(slot: &CheckedPath, old: &RuntimeDeployment,
+    plan: &VendorRetirementPlan) -> Result<()> {
+    if !plan.admission.is_exact() {
+        return Err("RecoveryRequired: vendor deactivation requires exact rule receipts".into());
+    }
+    validate_vendor_retirement_coverage(slot, old, plan)
+}
+
+fn validate_vendor_retirement_coverage(slot: &CheckedPath, old: &RuntimeDeployment,
     plan: &VendorRetirementPlan) -> Result<()> {
     let selection = match &plan.admission { VendorRetirementAdmission::ExactReceipt {} => None,
         VendorRetirementAdmission::AcknowledgedInterfaceAliases { selection } => Some(selection) };
@@ -576,6 +636,19 @@ pub(super) fn validate_vendor_retirement(slot: &CheckedPath, old: &RuntimeDeploy
             return Err("RecoveryRequired: vendor retirement preimage conflict".into());
         }
         seen.push(value.clone());
+    }
+    for item in &plan.already_absent {
+        if !required.contains(&item.receipt) || seen.contains(&item.receipt) {
+            return Err("RecoveryRequired: vendor absence overlaps or lacks owned rule custody".into());
+        }
+        let receipt = receive_receipt(slot, &old.host, &item.receipt)?;
+        receive_historical_environment(&item.scope, &item.observation).map_err(|error| error.to_string())?;
+        if item.scope != receipt.scope || item.name != receipt.actual_name
+            || !item.observation.persistent.is_empty() || !item.observation.active.is_empty()
+        {
+            return Err("RecoveryRequired: vendor absence does not bind both empty rule stores".into());
+        }
+        seen.push(item.receipt.clone());
     }
     if seen.len() != required.len() { return Err("RecoveryRequired: vendor retirement omitted owned rule".into()); }
     if selection.is_some_and(|selected| seen.iter().filter(|value| *value == &selected.receipt).count() != 1) {
@@ -1877,7 +1950,18 @@ fn journal_run<R: GatewayRuleRunner + ?Sized>(
     runner: &mut R,
     cancel: &AtomicBool,
 ) -> GatewayResult<EvidenceRef> {
-    let mut serial = 0u64;
+    journal_run_from(authority, dir, phase, request, runner, cancel, 0)
+}
+
+fn journal_run_from<R: GatewayRuleRunner + ?Sized>(
+    authority: &Authority,
+    dir: &Path,
+    phase: &str,
+    request: &GatewayRuleRequest,
+    runner: &mut R,
+    cancel: &AtomicBool,
+    mut serial: u64,
+) -> GatewayResult<EvidenceRef> {
     let mut last = None;
     let mut last_bytes = None;
     let mut persistence_error = None;
@@ -2035,35 +2119,226 @@ fn receive_inspection(
     Ok(observation)
 }
 
+fn vendor_rule_file(slot: &CheckedPath, dir: &Path, leaf: &str) -> Result<Option<EvidenceRef>> {
+    let path = dir.join(leaf);
+    let Some(pin) = CheckedPath::observe_review_file(&path)? else { return Ok(None); };
+    if !slot.contains(&pin)? { return Err("vendor rule evidence escaped its slot".into()); }
+    private(&pin.file)?;
+    let relative = path.strip_prefix(&slot.path).map_err(|_| "vendor rule evidence outside slot")?
+        .to_str().ok_or("vendor rule evidence path encoding")?.replace('\\', "/");
+    Ok(Some(EvidenceRef { path: relative, digest: hash(&pin.read_snapshot()?) }))
+}
+
+fn vendor_rule_serial(leaf: &str, prefix: &str) -> Result<Option<u64>> {
+    let Some(tail) = leaf.strip_prefix(prefix) else { return Ok(None); };
+    let value = tail.strip_suffix(".json").ok_or("vendor rule evidence name differs")?;
+    let serial = value.parse::<u64>().map_err(|_| "vendor rule evidence serial differs")?;
+    if serial.to_string() != value { return Err("vendor rule evidence serial is not canonical".into()); }
+    Ok(Some(serial))
+}
+
+fn vendor_rule_serials(dir: &Path, prefix: &str) -> Result<Vec<u64>> {
+    let mut serials = Vec::new();
+    for entry in fs::read_dir(NativeFsPath::from_path(dir)?.as_path()).map_err(|error| io("vendor rule journal", error))? {
+        let leaf = entry.map_err(|error| io("vendor rule journal entry", error))?.file_name();
+        let leaf = leaf.to_str().ok_or("vendor rule journal entry encoding")?;
+        if let Some(serial) = vendor_rule_serial(leaf, prefix)? { serials.push(serial); }
+    }
+    serials.sort_unstable();
+    Ok(serials)
+}
+
+enum VendorDeactivationDispatch {
+    Remove(u64),
+    Receive(EvidenceRef),
+}
+
+/// A durable native journal frame can outlive the caller's linked receipt.
+/// Only the final frame in the exact dispatch, bound to the held rule, counts.
+fn receive_vendor_deactivation_dispatch(
+    slot: &CheckedPath, dir: &Path, index: usize, plan: &RulePlan,
+) -> Result<VendorDeactivationDispatch> {
+    let dispatch_prefix = format!("vendor-rule-dispatch-{index}-");
+    let native_prefix = format!("vendor-rule-native-{index}-");
+    let not_started_prefix = format!("vendor-rule-not-started-{index}-");
+    let dispatches = vendor_rule_serials(dir, &dispatch_prefix)?;
+    let mut native = vendor_rule_serials(dir, &native_prefix)?.into_iter().peekable();
+    let mut decisions = Vec::new();
+    let mut next = 0;
+    for (position, &start) in dispatches.iter().enumerate() {
+        if start != next { return Err("RecoveryRequired: vendor rule dispatch sequence differs".into()); }
+        let dispatch = vendor_rule_file(slot, dir, &format!("{dispatch_prefix}{start}.json"))?
+            .ok_or("vendor rule dispatch record changed")?;
+        let request: GatewayRuleRequest = decode(&reference(slot, &dispatch)?)?;
+        require_invocation_request(plan, &request)?;
+        let upper = dispatches.get(position + 1).copied();
+        let mut terminal = None;
+        let mut started = false;
+        while native.peek().is_some_and(|&serial| upper.is_none_or(|limit| serial < limit)) {
+            let serial = native.next().ok_or("vendor native journal changed")?;
+            if serial != next { return Err("RecoveryRequired: vendor native journal sequence differs".into()); }
+            let frame = vendor_rule_file(slot, dir, &format!("{native_prefix}{serial}.json"))?
+                .ok_or("vendor native journal frame changed")?;
+            let result: GatewayAttempt = decode(&reference(slot, &frame)?)?;
+            require_invocation_request(plan, &result.request)?;
+            started |= matches!(&result.outcome.dispatch, GatewayDispatch::Started { .. });
+            terminal = Some((frame, result));
+            next = serial.checked_add(1).ok_or("vendor rule receipt serial overflow")?;
+        }
+        let (receipt, result) = terminal.ok_or("RecoveryRequired: vendor removal dispatch outcome is unconfirmed; no replay")?;
+        if let Some(decision) = vendor_rule_file(slot, dir, &format!("{not_started_prefix}{start}.json"))? {
+            let linked: EvidenceRef = decode(&reference(slot, &decision)?)?;
+            if linked != receipt || !is_terminal_not_started(&result.outcome) {
+                return Err("RecoveryRequired: vendor NotStarted evidence differs from its final journal frame".into());
+            }
+            decisions.push(start);
+        }
+        if is_terminal_not_started(&result.outcome) && !started {
+            require_terminal_remove_receipt(plan, &result)?;
+        } else if upper.is_none() && native_success(&result.outcome).is_ok() {
+            if vendor_rule_serials(dir, &not_started_prefix)? != decisions {
+                return Err("RecoveryRequired: unmatched vendor NotStarted evidence".into());
+            }
+            return Ok(VendorDeactivationDispatch::Receive(receipt));
+        } else {
+            return Err("RecoveryRequired: vendor removal dispatch outcome is unconfirmed; no replay".into());
+        }
+    }
+    if native.next().is_some() || vendor_rule_serials(dir, &not_started_prefix)? != decisions {
+        return Err("RecoveryRequired: vendor rule journal has an unassociated invocation".into());
+    }
+    Ok(VendorDeactivationDispatch::Remove(next))
+}
+
+fn require_vendor_deactivation_dispatch(
+    slot: &CheckedPath, dir: &Path, index: usize, plan: &RulePlan, mutation: &EvidenceRef,
+) -> Result<()> {
+    match receive_vendor_deactivation_dispatch(slot, dir, index, plan)? {
+        VendorDeactivationDispatch::Receive(received) if received == *mutation => Ok(()),
+        _ => Err("RecoveryRequired: vendor removal receipt differs from the final native journal frame".into()),
+    }
+}
+
+enum VendorDeactivationRuleState {
+    Complete(EvidenceRef),
+    Receive { mutation: EvidenceRef, linked: bool },
+    Remove(u64),
+}
+
+fn vendor_deactivation_rule_state(
+    slot: &CheckedPath, dir: &Path, index: usize, plan: &RulePlan,
+) -> Result<VendorDeactivationRuleState> {
+    if let Some(complete) = vendor_rule_file(slot, dir, &format!("vendor-rule-complete-{index}.json"))? {
+        let mutation = receive_vendor_retirement_step(slot, dir, index, plan, &complete)?;
+        require_vendor_deactivation_dispatch(slot, dir, index, plan, &mutation)?;
+        return Ok(VendorDeactivationRuleState::Complete(complete));
+    }
+    if let Some(received) = vendor_rule_file(slot, dir, &format!("vendor-rule-native-received-{index}.json"))? {
+        let mutation: EvidenceRef = decode(&reference(slot, &received)?)?;
+        require_vendor_deactivation_dispatch(slot, dir, index, plan, &mutation)?;
+        return Ok(VendorDeactivationRuleState::Receive { mutation, linked: true });
+    }
+    if !vendor_rule_serials(dir, &format!("vendor-rule-readback-{index}-"))?.is_empty() {
+        return Err("RecoveryRequired: vendor readback has no received removal".into());
+    }
+    match receive_vendor_deactivation_dispatch(slot, dir, index, plan)? {
+        VendorDeactivationDispatch::Receive(mutation) => Ok(VendorDeactivationRuleState::Receive { mutation, linked: false }),
+        VendorDeactivationDispatch::Remove(serial) => Ok(VendorDeactivationRuleState::Remove(serial)),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_STOP_AFTER_VENDOR_RULE_NATIVE_JOURNAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) fn execute_vendor_retirement<W: MaintenanceWindow>(
     bound: &BoundInstallation, authority: &Authority, dir: &Path, plan: &VendorRetirementPlan,
     runner: &mut Option<&mut dyn GatewayRuleRunner>, window: &mut W, cancel: &AtomicBool,
 ) -> GatewayResult<Vec<EvidenceRef>> {
     let old = authority.current.runtime_deployment.received()?;
-    validate_vendor_retirement(&authority.slot, old, plan)?;
+    let deactivation = authority.current.active_operation.as_ref().is_some_and(|op| op.kind == OperationKind::VendorDeactivation);
+    if deactivation {
+        validate_vendor_deactivation_retirement(&authority.slot, old, plan)?;
+    } else {
+        validate_vendor_retirement(&authority.slot, old, plan)?;
+    }
     let _host = old.receive_host(&authority.slot)?;
     let selection = match &plan.admission { VendorRetirementAdmission::ExactReceipt {} => None,
         VendorRetirementAdmission::AcknowledgedInterfaceAliases { selection } => Some(selection) };
+    let states = deactivation.then(|| plan.plans.iter().enumerate().map(|(index, item)|
+        vendor_deactivation_rule_state(&authority.slot, dir, index, item)).collect::<Result<Vec<_>>>()).transpose()?;
+    if let Some(states) = &states {
+        let mut unfinished = false;
+        for state in states {
+            match state {
+                VendorDeactivationRuleState::Complete(_) | VendorDeactivationRuleState::Receive { .. } if unfinished =>
+                    return Err("RecoveryRequired: vendor retirement evidence follows an unfinished step".into()),
+                VendorDeactivationRuleState::Complete(_) => {}
+                _ => unfinished = true,
+            }
+        }
+    }
     let mut steps = Vec::new();
     for (index, item) in plan.plans.iter().enumerate() {
+        let state = states.as_ref().map(|states| &states[index]);
+        if let Some(VendorDeactivationRuleState::Complete(complete)) = state {
+            steps.push(complete.clone());
+            continue;
+        }
         if cancel.load(Ordering::SeqCst) { return Err(GatewayRuleError::RecoveryRequired("vendor retirement cancelled after Pending".into())); }
         let active_runner = runner.as_deref_mut().ok_or_else(|| GatewayRuleError::RecoveryRequired("vendor retirement runner absent".into()))?;
         bound.revalidate_context()?;
         window.ensure_held()?;
-        let actual = inspect_owned(active_runner, &item.scope, &item.name, cancel)?;
-        let before = item.observation.as_ref().ok_or("vendor retirement preimage absent")?;
-        let reference = item.receipt.as_ref().ok_or("vendor retirement receipt absent")?;
-        let receipt = receive_receipt(&authority.slot, &old.host, reference)?;
-        let (persistent, active) = receive_vendor_pair(&receipt, reference, &actual, selection)?;
-        if !actual.administrator || before.persistent != actual.persistent || before.active != actual.active {
-            return Err(GatewayRuleError::MissingConfiguration("vendor retirement preimage changed".into()));
-        }
-        let request = GatewayRuleRequest::Remove { scope: item.scope.clone(), persistent: persistent.clone(), active: active.clone() };
-        let mutation = journal_run(authority, dir, &format!("vendor-rule-native-{index}"), &request, active_runner, cancel)?;
-        // Preserve the actual native result before another external call.
-        authority.save(dir, &format!("vendor-rule-native-received-{index}.json"), &json(&mutation)?)?;
-        let readback = journal_run(authority, dir, &format!("vendor-rule-readback-{index}"),
-            &GatewayRuleRequest::InspectOwned { scope: item.scope.clone(), name: item.name.clone() }, active_runner, cancel)?;
+        let mutation = match state {
+            Some(VendorDeactivationRuleState::Receive { mutation, linked }) => {
+                if !*linked {
+                    authority.save(dir, &format!("vendor-rule-native-received-{index}.json"), &json(mutation)?)?;
+                }
+                mutation.clone()
+            }
+            _ => {
+                let actual = inspect_owned(active_runner, &item.scope, &item.name, cancel)?;
+                let before = item.observation.as_ref().ok_or("vendor retirement preimage absent")?;
+                let reference = item.receipt.as_ref().ok_or("vendor retirement receipt absent")?;
+                let receipt = receive_receipt(&authority.slot, &old.host, reference)?;
+                let (persistent, active) = receive_vendor_pair(&receipt, reference, &actual, selection)?;
+                if !actual.administrator || before.persistent != actual.persistent || before.active != actual.active {
+                    return Err(GatewayRuleError::MissingConfiguration("vendor retirement preimage changed".into()));
+                }
+                let request = GatewayRuleRequest::Remove {
+                    scope: item.scope.clone(), persistent: persistent.clone(), active: active.clone(),
+                };
+                let phase = format!("vendor-rule-native-{index}");
+                let mutation = if let Some(VendorDeactivationRuleState::Remove(serial)) = state {
+                    window.ensure_held()?;
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err("RecoveryRequired: vendor retirement cancelled before dispatch".into());
+                    }
+                    authority.save(dir, &format!("vendor-rule-dispatch-{index}-{serial}.json"), &json(&request)?)?;
+                    let result = journal_run_from(authority, dir, &phase, &request, active_runner, cancel, *serial);
+                    #[cfg(test)]
+                    if TEST_STOP_AFTER_VENDOR_RULE_NATIVE_JOURNAL.with(|value| value.replace(false)) {
+                        return Err("RecoveryRequired: synthetic stop after vendor native journal".into());
+                    }
+                    result?
+                } else {
+                    journal_run(authority, dir, &phase, &request, active_runner, cancel)?
+                };
+                // Preserve the actual native result before another external call.
+                authority.save(dir, &format!("vendor-rule-native-received-{index}.json"), &json(&mutation)?)?;
+                mutation
+            }
+        };
+        let phase = format!("vendor-rule-readback-{index}");
+        let serial = if deactivation {
+            match vendor_rule_serials(dir, &format!("{phase}-"))?.last() {
+                Some(serial) => serial.checked_add(1).ok_or("vendor readback serial overflow")?,
+                None => 0,
+            }
+        } else { 0 };
+        let readback = journal_run_from(authority, dir, &phase,
+            &GatewayRuleRequest::InspectOwned { scope: item.scope.clone(), name: item.name.clone() }, active_runner, cancel, serial)?;
         let observed = receive_inspection(&authority.slot, &readback, &item.scope, &item.name, true)?;
         if !observed.persistent.is_empty() || !observed.active.is_empty() {
             return Err(GatewayRuleError::RecoveryRequired("vendor retired rule remains present".into()));
@@ -2078,30 +2353,48 @@ pub(super) fn receive_vendor_retirement(slot: &CheckedPath, dir: &Path,
     plan: &VendorRetirementPlan, steps: &[EvidenceRef]) -> Result<()> {
     if steps.len() != plan.plans.len() { return Err("RecoveryRequired: vendor retirement results missing".into()); }
     for (index, (item, value)) in plan.plans.iter().zip(steps).enumerate() {
-        let expected = dir.join(format!("vendor-rule-complete-{index}.json"));
-        let bytes = read_private(&expected)?;
-        if hash(&bytes) != value.digest || slot.path.join(&value.path) != expected {
-            return Err("RecoveryRequired: vendor retirement fixed result conflict".into());
-        }
-        let step: VendorRetirementStep = decode(&reference(slot, value)?)?;
-        let received: EvidenceRef = decode(&read_private(&dir.join(format!("vendor-rule-native-received-{index}.json")))?)?;
-        let belongs = |reference: &EvidenceRef, prefix: &str| {
-            let path = slot.path.join(&reference.path);
-            path.parent() == Some(dir) && path.file_name().and_then(OsStr::to_str)
-                .and_then(|name| name.strip_prefix(prefix)).and_then(|tail| tail.strip_suffix(".json"))
-                .is_some_and(|serial| !serial.is_empty() && serial.bytes().all(|b| b.is_ascii_digit()))
-        };
-        if received != step.mutation || !belongs(&step.mutation, &format!("vendor-rule-native-{index}-"))
-            || !belongs(&step.readback, &format!("vendor-rule-readback-{index}-")) {
-            return Err("RecoveryRequired: vendor retirement journal association conflict".into());
-        }
-        receive_mutation(slot, &step.mutation, item)?;
-        let readback = receive_inspection(slot, &step.readback, &item.scope, &item.name, true)?;
-        if !readback.persistent.is_empty() || !readback.active.is_empty() {
-            return Err("RecoveryRequired: vendor retirement readback not empty".into());
-        }
+        receive_vendor_retirement_step(slot, dir, index, item, value)?;
     }
     Ok(())
+}
+
+pub(super) fn receive_vendor_deactivation_rule_steps(
+    slot: &CheckedPath, dir: &Path, plan: &VendorRetirementPlan, steps: &[EvidenceRef],
+) -> Result<()> {
+    if steps.len() != plan.plans.len() { return Err("RecoveryRequired: vendor retirement results missing".into()); }
+    for (index, (item, value)) in plan.plans.iter().zip(steps).enumerate() {
+        let mutation = receive_vendor_retirement_step(slot, dir, index, item, value)?;
+        require_vendor_deactivation_dispatch(slot, dir, index, item, &mutation)?;
+    }
+    Ok(())
+}
+
+fn receive_vendor_retirement_step(
+    slot: &CheckedPath, dir: &Path, index: usize, item: &RulePlan, value: &EvidenceRef,
+) -> Result<EvidenceRef> {
+    let expected = dir.join(format!("vendor-rule-complete-{index}.json"));
+    let bytes = read_private(&expected)?;
+    if hash(&bytes) != value.digest || slot.path.join(&value.path) != expected {
+        return Err("RecoveryRequired: vendor retirement fixed result conflict".into());
+    }
+    let step: VendorRetirementStep = decode(&reference(slot, value)?)?;
+    let received: EvidenceRef = decode(&read_private(&dir.join(format!("vendor-rule-native-received-{index}.json")))?)?;
+    let belongs = |reference: &EvidenceRef, prefix: &str| {
+        let path = slot.path.join(&reference.path);
+        path.parent() == Some(dir) && path.file_name().and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix(prefix)).and_then(|tail| tail.strip_suffix(".json"))
+            .is_some_and(|serial| !serial.is_empty() && serial.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if received != step.mutation || !belongs(&step.mutation, &format!("vendor-rule-native-{index}-"))
+        || !belongs(&step.readback, &format!("vendor-rule-readback-{index}-")) {
+        return Err("RecoveryRequired: vendor retirement journal association conflict".into());
+    }
+    receive_mutation(slot, &step.mutation, item)?;
+    let readback = receive_inspection(slot, &step.readback, &item.scope, &item.name, true)?;
+    if !readback.persistent.is_empty() || !readback.active.is_empty() {
+        return Err("RecoveryRequired: vendor retirement readback not empty".into());
+    }
+    Ok(step.mutation)
 }
 
 pub(super) fn retained_vendor_retirement(slot: &CheckedPath, dir: &Path,
@@ -2120,16 +2413,16 @@ pub(super) fn retained_vendor_retirement(slot: &CheckedPath, dir: &Path,
 
 pub(super) fn recheck_vendor_retirement(authority: &Authority, operation_dir: &Path, plan: &VendorRetirementPlan,
     runner: &mut Option<&mut dyn GatewayRuleRunner>, cancel: &AtomicBool) -> GatewayResult<Vec<EvidenceRef>> {
-    if plan.plans.is_empty() { return Ok(Vec::new()); }
+    if plan.plans.is_empty() && plan.already_absent.is_empty() { return Ok(Vec::new()); }
     if runner.is_none() { return Err(GatewayRuleError::RecoveryRequired("vendor retirement runner absent".into())); }
     let directory = operation_dir.join(format!("vendor-rule-final-{}", unique_id()?));
     create_private_dir(&directory)?;
     let mut checks = Vec::new();
-    for (index, item) in plan.plans.iter().enumerate() {
+    for (index, (scope, name)) in plan.final_checks().enumerate() {
         let active_runner = runner.as_deref_mut().ok_or_else(|| GatewayRuleError::RecoveryRequired("vendor retirement runner absent".into()))?;
         let value = journal_run(authority, &directory, &format!("final-{index}"),
-            &GatewayRuleRequest::InspectOwned { scope: item.scope.clone(), name: item.name.clone() }, active_runner, cancel)?;
-        let actual = receive_inspection(&authority.slot, &value, &item.scope, &item.name, true)?;
+            &GatewayRuleRequest::InspectOwned { scope: scope.clone(), name: name.into() }, active_runner, cancel)?;
+        let actual = receive_inspection(&authority.slot, &value, scope, name, true)?;
         if !actual.persistent.is_empty() || !actual.active.is_empty() {
             return Err(GatewayRuleError::RecoveryRequired("retired prior-host rule became present".into()));
         }
@@ -2140,9 +2433,11 @@ pub(super) fn recheck_vendor_retirement(authority: &Authority, operation_dir: &P
 
 pub(super) fn receive_vendor_final_checks(slot: &CheckedPath, operation_dir: &Path,
     plan: &VendorRetirementPlan, checks: &[EvidenceRef]) -> Result<()> {
-    if checks.len() != plan.plans.len() { return Err("RecoveryRequired: vendor final rule readbacks missing".into()); }
+    if checks.len() != plan.plans.len() + plan.already_absent.len() {
+        return Err("RecoveryRequired: vendor final rule readbacks missing".into());
+    }
     let mut selected_parent: Option<PathBuf> = None;
-    for (index, (item, value)) in plan.plans.iter().zip(checks).enumerate() {
+    for (index, ((scope, name), value)) in plan.final_checks().zip(checks).enumerate() {
         let path = slot.path.join(&value.path);
         let parent = path.parent().ok_or("vendor final rule directory absent")?;
         let dir_id = parent.file_name().and_then(OsStr::to_str)
@@ -2156,7 +2451,7 @@ pub(super) fn receive_vendor_final_checks(slot: &CheckedPath, operation_dir: &Pa
             return Err("RecoveryRequired: vendor final rule readback association conflict".into());
         }
         selected_parent.get_or_insert_with(|| parent.to_owned());
-        let actual = receive_inspection(slot, value, &item.scope, &item.name, true)?;
+        let actual = receive_inspection(slot, value, scope, name, true)?;
         if !actual.persistent.is_empty() || !actual.active.is_empty() {
             return Err("RecoveryRequired: vendor final rule readback not empty".into());
         }
@@ -3431,7 +3726,8 @@ mod tests {
         let old: VendorRetirementPlan = serde_json::from_str(r#"{"plans":[]}"#).unwrap();
         assert!(old.admission.is_exact());
         assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"plans":[]}"#);
-        let selected = VendorRetirementPlan { plans: Vec::new(), admission: VendorRetirementAdmission::AcknowledgedInterfaceAliases { selection } };
+        let selected = VendorRetirementPlan { plans: Vec::new(), already_absent: Vec::new(),
+            admission: VendorRetirementAdmission::AcknowledgedInterfaceAliases { selection } };
         let bytes = json(&selected).unwrap();
         let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(wire["admission"]["kind"], "acknowledgedInterfaceAliases");
@@ -3809,6 +4105,230 @@ mod tests {
             record(&result).unwrap_or_else(|_| panic!("could not persist synthetic native result"));
             result
         }
+    }
+
+    struct VendorDeactivationRuleRunner {
+        rules: Vec<(GatewayNamespace, EffectFixtureRunner)>,
+        interrupt_after_readback: bool,
+        stop_before_dispatch: bool,
+        lose_remove_receipt: bool,
+        one_sided: bool,
+    }
+
+    impl GatewayRuleRunner for VendorDeactivationRuleRunner {
+        fn run(&mut self, request: &GatewayRuleRequest, cancel: &AtomicBool,
+            record: &mut dyn FnMut(&GatewayNativeOutcome) -> Result<()>) -> GatewayNativeOutcome {
+            let scope = match request {
+                GatewayRuleRequest::Inspect { scope, .. } | GatewayRuleRequest::InspectOwned { scope, .. }
+                | GatewayRuleRequest::Create { scope, .. } | GatewayRuleRequest::Remove { scope, .. } => scope,
+            };
+            if matches!(request, GatewayRuleRequest::Remove { .. }) && std::mem::take(&mut self.stop_before_dispatch) {
+                let mut stopped = outcome();
+                stopped.dispatch = GatewayDispatch::NotStarted("synthetic stop before dispatch".into());
+                stopped.execution = GatewayExecution::NotStarted;
+                stopped.action = GatewayActionReport::NotInvoked;
+                record(&stopped).unwrap();
+                return stopped;
+            }
+            let (_, runner) = self.rules.iter_mut().find(|(namespace, _)| namespace == &scope.namespace).unwrap();
+            let lose = self.lose_remove_receipt && matches!(request, GatewayRuleRequest::Remove { .. });
+            let one_sided = self.one_sided && matches!(request, GatewayRuleRequest::InspectOwned { .. });
+            let fixture_outcome = |actual: &mut GatewayNativeOutcome| {
+                if lose {
+                    actual.stdout.finalization = GatewayCaptureState::Failed("synthetic lost removal receipt".into());
+                }
+                if one_sided {
+                    actual.inspection.as_mut().unwrap().active.clear();
+                }
+            };
+            let mut outcome = runner.run(request, cancel, &mut |actual| {
+                let mut actual = actual.clone();
+                fixture_outcome(&mut actual);
+                record(&actual)
+            });
+            fixture_outcome(&mut outcome);
+            if self.interrupt_after_readback && runner.removes != 0 && runner.rule.is_none()
+                && matches!(request, GatewayRuleRequest::InspectOwned { .. })
+            {
+                self.interrupt_after_readback = false;
+                cancel.store(true, Ordering::SeqCst);
+            }
+            outcome
+        }
+    }
+
+    struct VendorDeactivationFixtureWindow;
+    impl MaintenanceWindow for VendorDeactivationFixtureWindow {
+        fn ensure_held(&mut self) -> Result<()> { Ok(()) }
+    }
+
+    fn vendor_deactivation_with_rules(cancel: &AtomicBool) -> (PathBuf, String, Vec<u8>, VendorDeactivationRuleRunner) {
+        use super::super::runtime_upgrade::tests::setup_vendor_deactivation_gateway_fixture;
+
+        let (root, desktop) = setup_vendor_deactivation_gateway_fixture();
+        let bound = BoundInstallation::open(&desktop).unwrap();
+        let applied = observe_apply_current(&bound).unwrap();
+        let admission = admit_runtime_read_checked(BoundInstallation::open(&desktop).unwrap(), "wsl-gui-v2", &applied).unwrap();
+        let host = CheckedPath::open(admission.host().as_path(), PathKind::File, PathPurpose::Executable).unwrap();
+        drop(admission);
+        let first = namespace();
+        let second = GatewayNamespace { interface_index: 20, interface_alias: "vEthernet (second fixture)".into(),
+            local_address: Ipv4Addr::new(172, 21, 0, 1), source_address: Ipv4Addr::new(172, 21, 0, 2) };
+        let namespaces = [first, second];
+        let rules = namespaces.iter().cloned().map(|namespace| (namespace, EffectFixtureRunner {
+            rule: None, healthy: true, creates: 0, removes: 0,
+        })).collect();
+        let mut runner = VendorDeactivationRuleRunner {
+            rules, interrupt_after_readback: false, stop_before_dispatch: false, lose_remove_receipt: false, one_sided: false,
+        };
+        let prepared = prepare_gateway_rules_checked(&bound, &host, &namespaces, &mut runner, cancel, &applied).unwrap();
+        let current = ensure_gateway_rules_with_current(prepared, &mut runner, &mut VendorDeactivationFixtureWindow, cancel).unwrap();
+        let ApplyCurrentObservation::Settled { slot_id, .. } = current else { panic!("expected configured slot"); };
+        let archive = bound.archive.path.clone();
+        drop(bound);
+        drop(host);
+        fs::rename(&desktop, root.join("old-desktop")).unwrap();
+        fs::rename(&archive, root.join("old-archive")).unwrap();
+        write_private(&desktop, b"MZ newer synthetic Desktop, never launched").unwrap();
+        let replacement = desktop_hook::vendor_deactivation_archive_fixture(b"const replacementVendor = true;");
+        write_private(&archive, &replacement).unwrap();
+        initialize_inherited_fixture(&archive).unwrap();
+        (desktop, slot_id, replacement, runner)
+    }
+
+    #[test]
+    #[ignore = "explicit private native fixture; in-memory rule runner only"]
+    fn vendor_deactivation_preserves_foreign_rule_and_recovers_mixed_confirmed_absence() {
+        let cancel = AtomicBool::new(false);
+        let (desktop, slot, replacement, mut runner) = vendor_deactivation_with_rules(&cancel);
+        let bind = || BoundInstallation::open(&desktop).unwrap();
+        let exact = runner.rules[0].1.rule.clone().unwrap();
+        runner.rules[0].1.rule.as_mut().unwrap().instance_id = Some("different-native-rule".into());
+        runner.rules[1].1.rule = None;
+        let expected = observe_vendor_deactivation(&bind(), &slot).unwrap().unwrap();
+        let result = settle_vendor_deactivation(bind(), &expected, &[2; 32], Some(&mut runner), &cancel, &mut VendorDeactivationFixtureWindow);
+        assert!(matches!(result, Err(GatewayRuleError::MissingConfiguration(_))));
+        assert_eq!(Authority::open(&bind(), false, true).unwrap().current.mode, Mode::SettledApplied);
+        assert_eq!(runner.rules.iter().map(|(_, item)| item.removes).sum::<usize>(), 0);
+        assert_eq!(runner.rules[0].1.rule.as_ref().unwrap().instance_id.as_deref(), Some("different-native-rule"));
+
+        runner.rules[0].1.rule = Some(exact);
+        runner.one_sided = true;
+        assert!(settle_vendor_deactivation(bind(), &expected, &[2; 32], Some(&mut runner), &cancel, &mut VendorDeactivationFixtureWindow).is_err());
+        assert_eq!(Authority::open(&bind(), false, true).unwrap().current.mode, Mode::SettledApplied);
+        assert_eq!(runner.rules.iter().map(|(_, item)| item.removes).sum::<usize>(), 0);
+        runner.one_sided = false;
+
+        runner.interrupt_after_readback = true;
+        assert!(settle_vendor_deactivation(bind(), &expected, &[2; 32], Some(&mut runner), &cancel, &mut VendorDeactivationFixtureWindow).is_err());
+        assert_eq!(Authority::open(&bind(), false, true).unwrap().current.mode, Mode::Pending);
+        assert_eq!(runner.rules.iter().map(|(_, item)| item.removes).sum::<usize>(), 1);
+        cancel.store(false, Ordering::SeqCst);
+        let pending = observe_vendor_deactivation(&bind(), &slot).unwrap().unwrap();
+        assert!(settle_vendor_deactivation(bind(), &pending, &[3; 32], Some(&mut runner), &cancel, &mut VendorDeactivationFixtureWindow).is_err());
+        let settled = settle_vendor_deactivation(bind(), &pending, &[2; 32], Some(&mut runner), &cancel, &mut VendorDeactivationFixtureWindow).unwrap();
+        assert_eq!(runner.rules.iter().map(|(_, item)| item.removes).sum::<usize>(), 1);
+        let authority = Authority::open(&bind(), false, false).unwrap();
+        let evidence = &authority.current.settled.as_ref().unwrap().evidence;
+        let Settlement::VendorDeactivation(outcome) = decode(&reference(&authority.slot, evidence).unwrap()).unwrap() else {
+            panic!("expected deactivation evidence");
+        };
+        let pending: Current = decode(&reference(&authority.slot, &outcome.pending).unwrap()).unwrap();
+        let (intent, _) = receive_vendor_deactivation_pending(&authority.slot, &pending, pending.active_operation.as_ref().unwrap()).unwrap();
+        assert_eq!(intent.rules.already_absent.len(), 1);
+        assert_eq!(outcome.rule_steps.len(), 1);
+        assert_eq!(outcome.rule_final_checks.len(), 2);
+        drop(authority);
+        assert!(runner.rules.iter().all(|(_, item)| item.rule.is_none()));
+        assert_eq!(bind().bytes(), replacement.as_slice());
+        require_reverted_desktop_for_native_rollback(&bind(), &settled).unwrap();
+    }
+
+    #[test]
+    #[ignore = "explicit private native fixture; in-memory rule runner only"]
+    fn vendor_deactivation_resumes_never_dispatched_and_unstarted_suffix() {
+        let cancel = AtomicBool::new(false);
+        let (desktop, slot, replacement, mut runner) = vendor_deactivation_with_rules(&cancel);
+        let bind = || BoundInstallation::open(&desktop).unwrap();
+        let removals = |runner: &VendorDeactivationRuleRunner| runner.rules.iter().map(|(_, item)| item.removes).sum::<usize>();
+        let expected = || observe_vendor_deactivation(&bind(), &slot).unwrap().unwrap();
+        runner.stop_before_dispatch = true;
+        let result = settle_vendor_deactivation(bind(), &expected(), &[2; 32], Some(&mut runner), &cancel, &mut VendorDeactivationFixtureWindow);
+        assert!(matches!(result, Err(GatewayRuleError::NativeUnsettled { .. })));
+        assert_eq!(Authority::open(&bind(), false, true).unwrap().current.mode, Mode::Pending);
+        assert_eq!(removals(&runner), 0);
+
+        runner.interrupt_after_readback = true;
+        let result = settle_vendor_deactivation(bind(), &expected(), &[2; 32], Some(&mut runner), &cancel, &mut VendorDeactivationFixtureWindow);
+        assert!(result.is_err());
+        assert_eq!(Authority::open(&bind(), false, true).unwrap().current.mode, Mode::Pending);
+        assert_eq!(removals(&runner), 1);
+
+        cancel.store(false, Ordering::SeqCst);
+        let settled = settle_vendor_deactivation(bind(), &expected(), &[2; 32], Some(&mut runner), &cancel, &mut VendorDeactivationFixtureWindow).unwrap();
+        assert_eq!(removals(&runner), 2);
+        assert!(runner.rules.iter().all(|(_, item)| item.removes == 1 && item.rule.is_none()));
+        require_reverted_desktop_for_native_rollback(&bind(), &settled).unwrap();
+        assert_eq!(bind().bytes(), replacement.as_slice());
+    }
+
+    #[test]
+    #[ignore = "explicit private native fixture; in-memory rule runner only"]
+    fn vendor_deactivation_receives_terminal_journal_before_the_separate_link() {
+        for not_started in [false, true] {
+            let cancel = AtomicBool::new(false);
+            let (desktop, slot, replacement, mut runner) = vendor_deactivation_with_rules(&cancel);
+            let bind = || BoundInstallation::open(&desktop).unwrap();
+            let expected = || observe_vendor_deactivation(&bind(), &slot).unwrap().unwrap();
+            runner.rules[1].1.rule = None;
+            runner.stop_before_dispatch = not_started;
+            TEST_STOP_AFTER_VENDOR_RULE_NATIVE_JOURNAL.with(|value| value.set(true));
+            let result = settle_vendor_deactivation(bind(), &expected(), &[2; 32], Some(&mut runner),
+                &cancel, &mut VendorDeactivationFixtureWindow);
+            assert!(result.unwrap_err().to_string().contains("synthetic stop after vendor native journal"));
+            assert_eq!(runner.rules[0].1.removes, usize::from(!not_started));
+
+            let authority = Authority::open(&bind(), false, true).unwrap();
+            assert_eq!(authority.current.mode, Mode::Pending);
+            let operation = authority.current.active_operation.as_ref().unwrap();
+            let path = authority.slot.path.join(&operation.intent.path);
+            let directory = path.parent().unwrap();
+            assert!(!vendor_rule_serials(directory, "vendor-rule-native-0-").unwrap().is_empty());
+            assert!(vendor_rule_file(&authority.slot, directory, "vendor-rule-native-received-0.json").unwrap().is_none());
+            assert!(vendor_rule_serials(directory, "vendor-rule-not-started-0-").unwrap().is_empty());
+            drop(authority);
+
+            let settled = settle_vendor_deactivation(bind(), &expected(), &[2; 32], Some(&mut runner),
+                &cancel, &mut VendorDeactivationFixtureWindow).unwrap();
+            assert_eq!(runner.rules[0].1.removes, 1);
+            assert_eq!(runner.rules[1].1.removes, 0);
+            assert_eq!(bind().bytes(), replacement.as_slice());
+            require_reverted_desktop_for_native_rollback(&bind(), &settled).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit private native fixture; in-memory rule runner only"]
+    fn vendor_deactivation_holds_pending_when_remove_receipt_is_lost() {
+        let cancel = AtomicBool::new(false);
+        let (desktop, slot, replacement, mut runner) = vendor_deactivation_with_rules(&cancel);
+        let bind = || BoundInstallation::open(&desktop).unwrap();
+        runner.rules[1].1.rule = None;
+        runner.lose_remove_receipt = true;
+        let expected = observe_vendor_deactivation(&bind(), &slot).unwrap().unwrap();
+        assert!(matches!(settle_vendor_deactivation(bind(), &expected, &[2; 32], Some(&mut runner), &cancel,
+            &mut VendorDeactivationFixtureWindow), Err(GatewayRuleError::NativeUnsettled { .. })));
+        let authority = Authority::open(&bind(), false, true).unwrap();
+        assert_eq!(authority.current.mode, Mode::Pending);
+        let pending_digest = authority.digest.clone();
+        drop(authority);
+        assert_eq!(runner.rules.iter().map(|(_, item)| item.removes).sum::<usize>(), 1);
+        let pending = observe_vendor_deactivation(&bind(), &slot).unwrap().unwrap();
+        assert!(settle_vendor_deactivation(bind(), &pending, &[2; 32], Some(&mut runner), &cancel,
+            &mut VendorDeactivationFixtureWindow).is_err());
+        assert_eq!(Authority::open(&bind(), false, true).unwrap().digest, pending_digest);
+        assert_eq!(runner.rules.iter().map(|(_, item)| item.removes).sum::<usize>(), 1);
+        assert_eq!(bind().bytes(), replacement.as_slice());
     }
 
     #[test]

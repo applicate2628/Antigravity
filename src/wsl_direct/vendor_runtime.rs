@@ -6,6 +6,8 @@
 //! retirement. Acquired owners remain here until actual completion.
 use crate::windows_coordinator::{
     session, vendor_launch::VendorWslLaunch, OWNER_OBSERVATION_CADENCE as OBSERVATION_CADENCE,
+    child_environment::receive_vendor_login_environment,
+    windows_installation::{RuntimeRead, VendorLane},
 };
 use crate::wsl_runtime::{self, VendorAdmission};
 use std::ffi::{OsString, c_void};
@@ -104,25 +106,22 @@ pub(crate) fn owner(arguments: Vec<OsString>) -> i32 {
     };
     match admission {
         VendorAdmission::PassThrough { program, launch, lane } => {
-            let _lane = lane;
             let result = (|| {
                 if !continue_acquisition(&input, &cancellation, &mut input_failure) {
                     return cancelled_code(&input_failure);
                 }
-                let command = match wsl_runtime::passthrough_command(&program, &launch) {
+                let (command, producer) = match wsl_runtime::passthrough_command(&program, &launch, &lane) {
                     Ok(command) => command,
                     Err(_) => return PREPARATION_FAILED,
                 };
-                run_consumer(command, None, &input, &cancellation, &mut input_failure, || Ok(()))
+                run_consumer(command, None, &input, &cancellation, &mut input_failure, producer, || Ok(()))
             })();
             observer.finish_with_code(result)
         }
         VendorAdmission::Selected { read, lane, preparation } => {
             // These are deliberately retained on the owner thread. Only the
             // immutable preparation input and cancellation flag cross threads.
-            let _read = read;
-            let _lane = lane;
-            let result = run_selected(preparation, &input, &cancellation, &mut input_failure);
+            let result = run_selected(preparation, &input, &cancellation, &mut input_failure, &lane, &read);
             // Retire the owned input observer before either lane/read pin can
             // leave this scope, including every preparation and spawn failure.
             observer.finish_with_code(result)
@@ -135,7 +134,20 @@ fn run_selected(
     input: &Arc<OriginalInput>,
     cancellation: &Arc<AtomicBool>,
     input_failure: &mut Option<io::Error>,
+    lane: &VendorLane,
+    runtime: &RuntimeRead,
 ) -> i32 {
+    if !continue_acquisition(input, cancellation, input_failure) {
+        return cancelled_code(input_failure);
+    }
+    // The carrier is received before guest or gateway preparation can run.
+    // Environment and non-replaceable pins stay on this owner thread.
+    let inherited = std::env::vars_os().collect::<Vec<_>>();
+    let login_environment = match lane.pin_login_producer(Some(runtime))
+        .and_then(|producer| receive_vendor_login_environment(&inherited, producer)) {
+        Ok(environment) => environment,
+        Err(_) => return PREPARATION_FAILED,
+    };
     if !continue_acquisition(input, cancellation, input_failure) {
         return cancelled_code(input_failure);
     }
@@ -189,15 +201,14 @@ fn run_selected(
             thread::sleep(OBSERVATION_CADENCE);
         }
     }
-    // Environment is captured once and is not printed or persisted.
-    let inherited = std::env::vars_os().collect::<Vec<_>>();
     if !continue_acquisition(input, cancellation, input_failure) {
         if let Some(gateway) = gateway.as_mut() {
             settle_gateway(gateway);
         }
         return cancelled_code(input_failure);
     }
-    let command = match recipe.command(gateway.as_ref().and_then(session::GatewaySession::authenticated_endpoint), &inherited) {
+    let (command, producer) = match recipe.command(
+        gateway.as_ref().and_then(session::GatewaySession::authenticated_endpoint), &inherited, login_environment) {
         Ok(command) => command,
         Err(_) => {
             if let Some(gateway) = gateway.as_mut() {
@@ -206,7 +217,7 @@ fn run_selected(
             return PREPARATION_FAILED;
         }
     };
-    run_consumer(command, gateway, input, cancellation, input_failure,
+    run_consumer(command, gateway, input, cancellation, input_failure, producer,
         || recipe.recheck_before_spawn(cancellation))
 }
 
@@ -214,12 +225,13 @@ fn inherited_server_streams(command: &mut Command) {
     command.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
 }
 
-fn run_consumer(
+fn run_consumer<P>(
     mut command: Command,
     mut gateway: Option<session::GatewaySession>,
     input: &Arc<OriginalInput>,
     cancellation: &Arc<AtomicBool>,
     input_failure: &mut Option<io::Error>,
+    producer: P,
     pre_spawn: impl FnOnce() -> Result<(), String>,
 ) -> i32 {
     if let Some(gateway) = gateway.as_mut() {
@@ -258,6 +270,7 @@ fn run_consumer(
         return if pump_clean { cancelled_code(input_failure) } else { LIFETIME_FAILED };
     }
     let spawned = command.spawn();
+    drop(producer);
     // Command retains its input handle after spawn. Drop our last sink reader.
     drop(command);
     let mut consumer = match spawned {
@@ -696,6 +709,11 @@ mod tests {
     use std::os::windows::io::AsHandle;
     use std::time::Duration;
 
+    struct ProducerHold(std::rc::Rc<std::cell::Cell<bool>>);
+    impl Drop for ProducerHold {
+        fn drop(&mut self) { self.0.set(true); }
+    }
+
     #[test]
     fn consumer_refuses_eof_arriving_during_successful_pre_spawn_check() {
         let (mut reader, mut writer) = io::pipe().unwrap();
@@ -704,16 +722,37 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let observer = InputObserver::spawn(Arc::clone(&input), Arc::clone(&cancel)).unwrap();
         let mut failure = None;
-        let code = run_consumer(Command::new(""), None, &input, &cancel, &mut failure, move || {
+        let released = std::rc::Rc::new(std::cell::Cell::new(false));
+        let pin = ProducerHold(released.clone());
+        let observed = released.clone();
+        let code = run_consumer(Command::new(""), None, &input, &cancel, &mut failure, pin, move || {
+            assert!(!observed.get());
             drop(writer);
             Ok(())
         });
+        assert!(released.get());
         assert_eq!(observer.finish_with_code(code), CANCELLED);
         assert!(cancel.load(Ordering::SeqCst));
         assert!(failure.is_none());
         let mut retained = Vec::new();
         reader.read_to_end(&mut retained).unwrap();
         assert_eq!(retained, b"bootstrap\n");
+    }
+
+    #[test]
+    fn consumer_releases_its_producer_after_pre_spawn_error() {
+        let (reader, _writer) = io::pipe().unwrap();
+        let input = OriginalInput::pin(reader.as_handle()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut failure = None;
+        let released = std::rc::Rc::new(std::cell::Cell::new(false));
+        let pin = ProducerHold(released.clone());
+        let code = run_consumer(Command::new(""), None, &input, &cancel, &mut failure, pin, || {
+            assert!(!released.get());
+            Err("fixture pre-spawn error".into())
+        });
+        assert_eq!(code, PREPARATION_FAILED);
+        assert!(released.get());
     }
 
     #[test]

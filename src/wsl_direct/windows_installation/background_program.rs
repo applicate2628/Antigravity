@@ -78,6 +78,12 @@ impl LocalRelayObservation {
         let std::net::SocketAddr::V4(addr) = self.addr else { return None };
         matches!(self.program, LocalRelayProgramIdentity::Desktop(_)).then_some((addr, self.pid))
     }
+
+    #[cfg(test)]
+    pub(crate) fn desktop_fixture(addr: std::net::SocketAddrV4, image: ObjectId) -> Self {
+        Self { addr: addr.into(), pid: 1, instance: LocalRelayInstance::Process(1),
+            program: LocalRelayProgramIdentity::Desktop(image) }
+    }
 }
 
 #[derive(PartialEq, Eq)]

@@ -97,12 +97,6 @@ impl ProcessIdentity {
     }
 }
 
-/// A candidate locator received from a stable snapshot of relevant processes.
-/// The returned pin proves the selected file identity, not the mapped image bytes.
-pub(super) fn pick_process_executable(leaf: &OsStr) -> Result<CheckedPath> {
-    require_unique_image(receive_process_executables(leaf)?)
-}
-
 pub(super) fn receive_process_executables(leaf: &OsStr) -> Result<Vec<CheckedPath>> {
     let actor = ProcessIdentity::current()?;
     receive_process_images(

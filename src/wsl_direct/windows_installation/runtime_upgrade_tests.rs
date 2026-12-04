@@ -1376,20 +1376,23 @@ fn runtime_saved_context_pre_admission_probe() {
 }
 
 fn fixture(name: &str) -> Fixture {
-    // Both paths are caller inputs. There is no production state-root switch.
-    let parent = PathBuf::from(
-        std::env::var_os("AG_RUNTIME_UPGRADE_FIXTURE_PARENT")
-            .expect("explicit owned fixture parent"),
-    );
     let input = PathBuf::from(
         std::env::var_os("AG_ARCHIVE_INSTALL_FIXTURE").expect("received pristine archive fixture"),
     );
-    let parent = CheckedPath::open(&parent, PathKind::Directory, PathPurpose::Review).unwrap();
-    private(&parent.file).unwrap();
     let original = CheckedPath::open(&input, PathKind::File, PathPurpose::Source)
         .unwrap()
         .read_snapshot()
         .unwrap();
+    fixture_with_archive(name, original)
+}
+
+fn fixture_with_archive(name: &str, original: Vec<u8>) -> Fixture {
+    let parent = PathBuf::from(
+        std::env::var_os("AG_RUNTIME_UPGRADE_FIXTURE_PARENT")
+            .expect("explicit owned fixture parent"),
+    );
+    let parent = CheckedPath::open(&parent, PathKind::Directory, PathPurpose::Review).unwrap();
+    private(&parent.file).unwrap();
     desktop_hook::prepare_archive(&original).unwrap();
     let root = parent.path.join(format!("{name}-{}", unique_id().unwrap()));
     absent(&root).unwrap();
@@ -1509,6 +1512,316 @@ fn synthetic_full_wsl_deactivation_restores_archive_and_scoped_desktop_binary() 
     assert!(inventory.has_state);
     assert!(inventory.active_slots.is_empty());
     assert_eq!(observe_apply_current(&bound()).unwrap(), reverted);
+}
+
+impl Fixture {
+    fn vendor_deactivation_bound(&self) -> BoundInstallation {
+        BoundInstallation::open(&self.desktop).unwrap()
+    }
+
+    fn vendor_deactivation_current(&self) -> (Current, String) {
+        let authority = Authority::open(&self.vendor_deactivation_bound(), false, true).unwrap();
+        (authority.current.clone(), authority.digest.clone())
+    }
+}
+
+fn applied_vendor_deactivation_fixture(name: &str) -> Fixture {
+    let f = fixture_with_archive(name, desktop_hook::pristine_desktop_layout_fixture());
+    upgrade_runtime(f.vendor_deactivation_bound(), &f.host, &hash(&f.host.read_snapshot().unwrap()),
+        &f.assets, None, &mut Window).unwrap();
+    write_private(&f.root.join("state").join(user_state_location::WINDOWS_STATE_LEAF).join("user-data-fixture"),
+        b"preserve user bytes").unwrap();
+    f
+}
+
+pub(in super::super) fn setup_vendor_deactivation_gateway_fixture() -> (PathBuf, PathBuf) {
+    let f = applied_vendor_deactivation_fixture("vendor-deactivation-gateway");
+    (f.root, f.desktop)
+}
+
+fn vendor_deactivation_fixture(name: &str, replacement: &[u8]) -> (Fixture, Current, String) {
+    let f = applied_vendor_deactivation_fixture(name);
+    let (prior, digest) = f.vendor_deactivation_current();
+    let archive = f.desktop.parent().unwrap().join("resources/app.asar");
+    fs::rename(&f.desktop, f.root.join("retained-old-desktop")).unwrap();
+    fs::rename(&archive, f.root.join("retained-old-archive")).unwrap();
+    write_private(&f.desktop, b"MZ new synthetic vendor executable").unwrap();
+    write_private(&archive, replacement).unwrap();
+    initialize_inherited_fixture(&archive).unwrap();
+    (f, prior, digest)
+}
+
+fn vendor_deactivation_snapshot(f: &Fixture) -> SourceSnapshot {
+    read_path(&f.desktop.parent().unwrap().join("resources/app.asar"), READ | DELETE).unwrap()
+}
+
+#[test]
+#[ignore = "explicit private native fixture; no production installation or firewall"]
+fn vendor_deactivation_keeps_the_replacement_archive_and_unpatches_selected_binary() {
+    let replacement = desktop_hook::vendor_deactivation_archive_fixture(b"const newVendorLaunch = true;");
+    assert!(desktop_hook::inspect_archive(&replacement).is_err());
+    let (f, prior, digest) = vendor_deactivation_fixture("vendor-deactivation", &replacement);
+    assert!(observe_apply_current(&f.vendor_deactivation_bound()).is_err());
+    let before = vendor_deactivation_snapshot(&f);
+    let calls = TEST_NATIVE_CALLS.with(|value| value.get());
+    let cancel = AtomicBool::new(false);
+    let intent = [2; 32];
+    let expected = observe_vendor_deactivation(&f.vendor_deactivation_bound(), &prior.slot_id).unwrap().unwrap();
+    let settled = settle_vendor_deactivation(f.vendor_deactivation_bound(), &expected, &intent, None, &cancel, &mut Window).unwrap();
+
+    let user_data = f.root.join("state").join(user_state_location::WINDOWS_STATE_LEAF).join("user-data-fixture");
+    let authority = Authority::open(&f.vendor_deactivation_bound(), false, false).unwrap();
+    assert_eq!(authority.current.mode, Mode::SettledUnchanged);
+    assert_eq!(authority.current.binding.archive_digest, before.digest);
+    assert_eq!(authority.current.revision, prior.revision + 2);
+    let history = read_private(&authority.slot.path.join(format!("current.previous.{}.json", prior.revision))).unwrap();
+    assert_eq!(hash(&history), digest);
+    assert!(authority.current.runtime_deployment.received().is_err());
+    let received = receive_current_with_supersession(&authority.slot).unwrap();
+    let old_deployment = prior.runtime_deployment.received().unwrap();
+    assert!(received.aliases.contains(&prior.binding));
+    assert!(received.runtime_objects.contains(&old_deployment.host.native_id));
+    assert!(received.runtime_objects.contains(&old_deployment.gate.native_id));
+    drop(authority);
+
+    let bound = f.vendor_deactivation_bound();
+    require_reverted_desktop_for_native_rollback(&bound, &settled).unwrap();
+    let root = bound.root.path.clone();
+    drop(bound);
+    let binaries = root.join("resources/bin");
+    create_private_dir(&binaries).unwrap();
+    let server = binaries.join("language_server.exe");
+    let (original, patched) = crate::patch_binary::field_signatures();
+    let mut patched_server = patched.to_vec();
+    patched_server.extend_from_slice(crate::endpoint::PROXY_ENV_VAR.as_bytes());
+    write_private(&server, &patched_server).unwrap();
+    let root_pin = CheckedPath::open(&root, PathKind::Directory, PathPurpose::Review).unwrap();
+    let archive_path = root.join("resources/app.asar");
+    let held = admit_native_binary_for_rollback(&server, crate::patch_binary::binary_targets, |_| Ok(None), &settled).unwrap();
+    assert!(std::fs::OpenOptions::new().write(true).open(&archive_path).is_err());
+    assert!(fs::rename(&archive_path, f.root.join("would-be-displaced-archive")).is_err());
+    drop(held);
+    let results = crate::patch_binary::unpatch_binaries_with_admission(crate::patch_binary::binary_targets(&root), |target| {
+        let guard = admit_native_binary_for_rollback(target, crate::patch_binary::binary_targets, |_| Ok(None), &settled)?;
+        guard.require_target_within(&root_pin)?;
+        Ok(guard)
+    });
+    assert_eq!(results.len(), 1);
+    assert!(results[0].1.is_ok());
+    let mut expected_server = original.to_vec();
+    expected_server.extend_from_slice(&crate::patch_binary::proxy_var_original());
+    assert_eq!(fs::read(&server).unwrap(), expected_server);
+    assert_eq!(vendor_deactivation_snapshot(&f).bytes, replacement);
+    assert_eq!(vendor_deactivation_snapshot(&f).identity, before.identity);
+    assert_eq!(TEST_NATIVE_CALLS.with(|value| value.get()), calls);
+    assert_eq!(fs::read(user_data).unwrap(), b"preserve user bytes");
+    let inventory = wsl_rollback_inventory(&f.root.join("state").join(user_state_location::WINDOWS_STATE_LEAF)).unwrap();
+    assert!(inventory.has_state);
+    assert!(inventory.active_slots.is_empty());
+    assert!(observe_vendor_deactivation(&f.vendor_deactivation_bound(), &prior.slot_id).unwrap().is_none());
+    assert_eq!(observe_apply_current(&f.vendor_deactivation_bound()).unwrap(), settled);
+}
+
+#[test]
+#[ignore = "explicit private native fixture; synthetic Desktop only"]
+fn vendor_deactivation_reactivation_uses_the_new_original() {
+    let replacement = desktop_hook::pristine_desktop_layout_fixture();
+    let (f, prior, _) = vendor_deactivation_fixture("vendor-deactivation-reapply", &replacement);
+    let expected = observe_vendor_deactivation(&f.vendor_deactivation_bound(), &prior.slot_id).unwrap().unwrap();
+    let settled = settle_vendor_deactivation(f.vendor_deactivation_bound(), &expected, &[2; 32], None, &AtomicBool::new(false), &mut Window).unwrap();
+    let binaries = f.desktop.parent().unwrap().join("resources/bin");
+    create_private_dir(&binaries).unwrap();
+    let server = binaries.join("language_server.exe");
+    let (_, patched) = crate::patch_binary::field_signatures();
+    write_private(&server, &patched).unwrap();
+    let reactivated = upgrade_runtime_checked(f.vendor_deactivation_bound(), &f.host, &hash(&f.host.read_snapshot().unwrap()),
+        &f.assets, None, &mut Window, &settled).unwrap();
+    assert!(runtime_installed(&f.vendor_deactivation_bound()).unwrap());
+    let reopened = Authority::open(&f.vendor_deactivation_bound(), false, false).unwrap();
+    let received = receive_current_with_supersession(&reopened.slot).unwrap();
+    let old_deployment = prior.runtime_deployment.received().unwrap();
+    assert_eq!(received.current.slot_id, prior.slot_id);
+    assert_eq!(received.current.runtime_deployment.received().unwrap().gate.native_id, old_deployment.gate.native_id);
+    assert!(received.aliases.contains(&prior.binding));
+    assert!(received.runtime_objects.contains(&old_deployment.host.native_id));
+    assert!(received.runtime_objects.contains(&old_deployment.gate.native_id));
+    drop(reopened);
+    let rejected = crate::patch_binary::unpatch_binaries_with_admission(vec![server.clone()], |target| {
+        admit_native_binary_for_rollback(target, crate::patch_binary::binary_targets, |_| Ok(None), &settled)
+    });
+    assert!(rejected[0].1.is_err());
+    assert_eq!(fs::read(&server).unwrap(), patched);
+    prepare_revert_checked(f.vendor_deactivation_bound(), None, &mut Window, &reactivated).unwrap().execute().unwrap();
+    assert_eq!(vendor_deactivation_snapshot(&f).bytes, replacement);
+}
+
+#[test]
+#[ignore = "explicit private native fixture; synthetic Desktop only"]
+fn vendor_deactivation_reactivation_preserves_history_through_no_native_call() {
+    struct StopBeforeNativeApply { slot: PathBuf }
+    impl MaintenanceWindow for StopBeforeNativeApply {
+        fn ensure_held(&mut self) -> Result<()> {
+            let current: Current = decode(&read_private(&self.slot.join("current.json"))?)?;
+            if let Some(operation) = current.active_operation.as_ref().filter(|op| op.kind == OperationKind::UpgradeRuntime) {
+                let intent = self.slot.join(&operation.intent.path);
+                let directory = intent.parent().ok_or("runtime fixture operation directory absent")?;
+                if CheckedPath::observe_review_file(&directory.join("apply-v2-intent.json"))?.is_some() {
+                    return Err("fixture stops archive preflight before native replacement".into());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let replacement = desktop_hook::pristine_desktop_layout_fixture();
+    let (f, prior, _) = vendor_deactivation_fixture("vendor-deactivation-no-native-call", &replacement);
+    let bind = || f.vendor_deactivation_bound();
+    let expected = observe_vendor_deactivation(&bind(), &prior.slot_id).unwrap().unwrap();
+    let deactivated = settle_vendor_deactivation(bind(), &expected, &[2; 32], None, &AtomicBool::new(false), &mut Window).unwrap();
+    let slot = Authority::open(&bind(), false, false).unwrap().slot.path.clone();
+    let source_sha256 = hash(&f.host.read_snapshot().unwrap());
+    let calls = TEST_NATIVE_CALLS.with(|value| value.get());
+    let failure = upgrade_runtime_checked(bind(), &f.host, &source_sha256, &f.assets, None,
+        &mut StopBeforeNativeApply { slot }, &deactivated).unwrap_err();
+    assert!(failure.contains("fixture stops archive preflight before native replacement"));
+    let (pending, pending_digest) = f.vendor_deactivation_current();
+    assert_eq!(pending.mode, Mode::Pending);
+    let operation = pending.active_operation.as_ref().unwrap();
+    assert_eq!(operation.kind, OperationKind::UpgradeRuntime);
+    super::super::recover(bind(), &operation.id, &pending_digest, None, &mut Window).unwrap();
+    assert_eq!(TEST_NATIVE_CALLS.with(|value| value.get()), calls);
+    assert_eq!(vendor_deactivation_snapshot(&f).bytes, replacement);
+
+    let authority = Authority::open(&bind(), false, false).unwrap();
+    assert_eq!(authority.current.mode, Mode::SettledUnchanged);
+    let receipt = &authority.current.settled.as_ref().unwrap().evidence;
+    assert!(matches!(decode::<Settlement>(&reference(&authority.slot, receipt).unwrap()).unwrap(),
+        Settlement::RuntimeUpgrade(UpgradeOutcome::NoNativeCall { .. })));
+    let unchanged = authority.apply_current().unwrap();
+    assert_ne!(unchanged, deactivated);
+    drop(authority);
+
+    upgrade_runtime_checked(bind(), &f.host, &source_sha256, &f.assets, None, &mut Window, &unchanged).unwrap();
+    assert_eq!(TEST_NATIVE_CALLS.with(|value| value.get()), calls + 1);
+    let reopened = Authority::open(&bind(), false, false).unwrap();
+    let received = receive_current_with_supersession(&reopened.slot).unwrap();
+    let old_deployment = prior.runtime_deployment.received().unwrap();
+    assert_eq!(received.current.mode, Mode::SettledApplied);
+    assert_eq!(received.current.slot_id, prior.slot_id);
+    assert_eq!(received.current.runtime_deployment.received().unwrap().gate.native_id, old_deployment.gate.native_id);
+    assert!(received.aliases.contains(&prior.binding));
+    assert!(received.runtime_objects.contains(&old_deployment.host.native_id));
+    assert!(received.runtime_objects.contains(&old_deployment.gate.native_id));
+}
+
+#[test]
+#[ignore = "explicit private native fixture; synthetic Desktop only"]
+fn vendor_deactivation_refuses_stale_replacement_and_live_runtime() {
+    let replacement = desktop_hook::pristine_desktop_layout_fixture();
+    let (f, prior, digest) = vendor_deactivation_fixture("vendor-deactivation-stale", &replacement);
+    let expected = observe_vendor_deactivation(&f.vendor_deactivation_bound(), &prior.slot_id).unwrap().unwrap();
+    let authority = Authority::open(&f.vendor_deactivation_bound(), false, true).unwrap();
+    let gate = runtime_gate::read(&authority.slot, &prior.runtime_deployment.received().unwrap().gate.native_id).unwrap();
+    drop(authority);
+    assert!(settle_vendor_deactivation(f.vendor_deactivation_bound(), &expected, &[2; 32], None, &AtomicBool::new(false), &mut Window).is_err());
+    assert_eq!(f.vendor_deactivation_current().1, digest);
+    drop(gate);
+
+    fs::write(&f.desktop, b"MZ later vendor executable").unwrap();
+    assert!(settle_vendor_deactivation(f.vendor_deactivation_bound(), &expected, &[2; 32], None, &AtomicBool::new(false), &mut Window).is_err());
+    assert_eq!(f.vendor_deactivation_current().1, digest);
+    assert_eq!(vendor_deactivation_snapshot(&f).bytes, replacement);
+}
+
+#[test]
+#[ignore = "explicit private fixture parent and old synthetic Desktop ASAR; no Desktop or WSL process"]
+fn synthetic_desktop_238_replacement_reverts_and_reactivates_through_its_owner() {
+    let f = fixture("desktop-238-replacement");
+    assert_eq!(f.original, desktop_hook::pristine_desktop_layout_fixture());
+    let bound = || BoundInstallation::open(&f.desktop).unwrap();
+    let host_digest = hash(&f.host.read_snapshot().unwrap());
+    let initial = observe_apply_current(&bound()).unwrap();
+    let old = upgrade_runtime_checked(bound(), &f.host, &host_digest,
+        &f.assets, None, &mut Window, &initial).unwrap();
+    let ApplyCurrentObservation::Settled { slot_id, current_sha256 } = old else {
+        panic!("old runtime did not settle");
+    };
+
+    let new_original = desktop_hook::pristine_desktop_238_fixture();
+    let archive_path = f.desktop.parent().unwrap().join("resources/app.asar");
+    fs::write(NativeFsPath::from_path(&f.desktop).unwrap().as_path(),
+        b"MZ synthetic Desktop 2.38; never executed").unwrap();
+    fs::write(NativeFsPath::from_path(&archive_path).unwrap().as_path(), &new_original).unwrap();
+
+    let replacement = observe_apply_current(&bound()).unwrap();
+    let ApplyCurrentObservation::VendorReplacement(ref expected) = replacement else {
+        panic!("new archive was not qualified as the replacement: {replacement:?}");
+    };
+    assert_eq!(expected.slot_id, slot_id);
+    assert_eq!(expected.prior_current_sha256, current_sha256);
+    assert!(prepare_revert_checked(bound(), None, &mut Window, &replacement).is_err());
+    assert_eq!(bound().bytes(), new_original.as_slice());
+
+    // The existing vendor writer receives the new original before the strict
+    // rollback owner can act. An old preimage must never overwrite it.
+    let mut window = Window;
+    let cancellation = AtomicBool::new(false);
+    let update = prepare_vendor_update(&hex::encode(current_sha256), bound(), None,
+        VendorRuntimeInput::ReuseReceivedRuntime { source: &f.host, source_sha256: &host_digest },
+        None, &cancellation, &mut window).unwrap().execute(None, &cancellation).unwrap();
+    let applied = ApplyCurrentObservation::Settled { slot_id: update.slot_id, current_sha256: update.current_sha256 };
+    let reverted = prepare_revert_checked(bound(), None, &mut window, &applied)
+        .unwrap().execute_with_current().unwrap();
+    require_reverted_desktop_for_native_rollback(&bound(), &reverted).unwrap();
+    assert_eq!(bound().bytes(), new_original.as_slice());
+    assert!(wsl_rollback_inventory(&f.root.join("state").join(user_state_location::WINDOWS_STATE_LEAF))
+        .unwrap().active_slots.is_empty());
+
+    let reapplied = upgrade_runtime_checked(bound(), &f.host, &host_digest,
+        &f.assets, None, &mut window, &reverted).unwrap();
+    assert_eq!(observe_apply_current(&bound()).unwrap(), reapplied);
+    let readback_bound = bound();
+    let authority = Authority::open(&readback_bound, false, false).unwrap();
+    let current = &authority.current;
+    assert_eq!(current.mode, Mode::SettledApplied);
+    let applied = current.settled.as_ref().unwrap().applied.as_ref().unwrap();
+    assert_eq!(applied.pre_digest, hash(&new_original));
+}
+
+#[test]
+#[ignore = "explicit private fixture with an inert synthetic producer; no process launch"]
+fn vendor_login_archive_pin_denies_replacement_until_released() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::DELETE as FILE_DELETE_ACCESS;
+
+    let f = fixture("vendor-login-archive-pin");
+    let archive_path = f.desktop.parent().unwrap().join("resources/app.asar");
+    let source_path = NativeFsPath::from_path(&archive_path).unwrap();
+    assert!(BoundInstallation::open(&f.desktop).unwrap().pin_vendor_login_archive(&f.host).is_err());
+    let open_for_rename = || OpenOptions::new().access_mode(FILE_DELETE_ACCESS)
+        .share_mode(READ | WRITE | DELETE).open(source_path.as_path());
+    for (imports, pristine) in [
+        (false, desktop_hook::pristine_desktop_layout_fixture()),
+        (true, desktop_hook::pristine_desktop_238_fixture()),
+    ] {
+        let candidate = desktop_hook::prepare_gui_archive(&pristine, f.host.as_path().to_str().unwrap()).unwrap();
+        fs::write(source_path.as_path(), &candidate.bytes).unwrap();
+        let bound = BoundInstallation::open(&f.desktop).unwrap();
+        let (actual, held) = bound.pin_vendor_login_archive(&f.host).unwrap();
+        drop(bound);
+        assert_eq!(actual, imports);
+        assert_eq!(open_for_rename().unwrap_err().raw_os_error(),
+            Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32));
+        assert_eq!(held.read_snapshot().unwrap(), candidate.bytes);
+        drop(held);
+        drop(open_for_rename().unwrap());
+    }
+    let renamed = archive_path.with_file_name("retained-synthetic-producer.asar");
+    absent(&renamed).unwrap();
+    let destination_path = NativeFsPath::from_path(&renamed).unwrap();
+    let last = fs::read(source_path.as_path()).unwrap();
+    fs::rename(source_path.as_path(), destination_path.as_path()).unwrap();
+    assert_eq!(fs::read(destination_path.as_path()).unwrap(), last);
 }
 
 #[test]

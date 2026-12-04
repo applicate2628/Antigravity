@@ -4,7 +4,7 @@
 use std::ffi::{OsStr, OsString};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::process::Command;
-use crate::binary_profile::PROXY_VAR_NEW;
+use crate::binary_profile::{PROXY_VAR_NEW, WslTransport};
 use crate::wsl_direct_gateway_auth::GatewayCredential;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,6 +41,122 @@ fn same_key(key: &OsStr, canonical: &str) -> bool {
     let mut keys = Command::new("");
     keys.env(key, "").env(canonical, "");
     keys.get_envs().count() == 1
+}
+
+pub(crate) const VENDOR_LOGIN_ENVIRONMENT: &str = "AGY_WSL_ENV_EXPORTS";
+// Desktop 2.38's WSL_SKIPPED_ENV_VARS exports neither the login shell's
+// dropped/injected variables nor the guest/bootstrap variables it owns.
+const VENDOR_SKIPPED_LOGIN_EXPORTS: &[&str] = &[
+    "PWD", "OLDPWD", "SHLVL", "_", "PS1", "PS2", "PROMPT_COMMAND", "TERM", "COLUMNS", "LINES", "SSH_CLIENT",
+    "ANTIGRAVITY_RESOLVING_ENVIRONMENT", "DISABLE_AUTO_UPDATE", "ZSH_TMUX_AUTOSTARTED", "ZSH_TMUX_AUTOSTART",
+    "ANTIGRAVITY_SERVER_CSRF_TOKEN", "AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP", "ANTIGRAVITY_VSCODE_HOST",
+    VENDOR_LOGIN_ENVIRONMENT, "AGY_BROWSER_ACTIVE_PORT_FILE", "AGY_BROWSER_WS_URL",
+    "CHROME_DEVTOOLS_MCP_JS", "CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY",
+    "CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS", "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS",
+    "HOME", "IFS", "WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV",
+];
+
+/// Only the exact installed producer may import the vendor's WSLENV carrier.
+/// The payload stays in the child environment, outside argv and diagnostics.
+pub(crate) struct VendorLoginEnvironment<P> {
+    exports: Option<VendorLoginExports>,
+    producer: P,
+}
+
+impl<P> VendorLoginEnvironment<P> {
+    pub(crate) fn prepares_guest(&self) -> bool { self.exports.is_some() }
+
+    pub(crate) fn bind_child(self, command: &mut Command, transport: WslTransport) -> P {
+        if let Some(exports) = self.exports {
+            command.env(VENDOR_LOGIN_ENVIRONMENT, exports.for_transport(transport));
+        }
+        self.producer
+    }
+}
+
+struct VendorLoginExports {
+    source: String,
+    routing_records: Vec<std::ops::Range<usize>>,
+}
+
+impl VendorLoginExports {
+    fn for_transport(self, transport: WslTransport) -> String {
+        if transport == WslTransport::Disabled || self.routing_records.is_empty() {
+            return self.source;
+        }
+        let mut filtered = String::new();
+        let mut start = 0;
+        for record in self.routing_records {
+            filtered.push_str(&self.source[start..record.start]);
+            start = record.end;
+        }
+        filtered.push_str(&self.source[start..]);
+        if filtered.ends_with('\n') { filtered.pop(); }
+        filtered
+    }
+}
+
+pub(crate) fn receive_vendor_login_environment<P>(
+    inherited: &[(OsString, OsString)],
+    (imports, producer): (bool, P),
+) -> Result<VendorLoginEnvironment<P>, String> {
+    if !imports { return Ok(VendorLoginEnvironment { exports: None, producer }); }
+    let mut carriers = inherited.iter().filter(|(key, _)| same_key(key, VENDOR_LOGIN_ENVIRONMENT));
+    let Some((key, value)) = carriers.next() else {
+        return Ok(VendorLoginEnvironment { exports: None, producer });
+    };
+    let invalid = "invalid vendor WSL login environment carrier";
+    if key.as_os_str() != OsStr::new(VENDOR_LOGIN_ENVIRONMENT) || carriers.next().is_some() {
+        return Err(invalid.into());
+    }
+    let mut transfers = inherited.iter().filter(|(key, _)| same_key(key, "WSLENV"));
+    let (_, entries) = transfers.next().ok_or(invalid)?;
+    if transfers.next().is_some() { return Err(invalid.into()); }
+    let mut declarations = entries.to_str().ok_or(invalid)?.split(':').filter(|entry| {
+        same_key(OsStr::new(entry.split_once('/').map_or(*entry, |(name, _)| name)), VENDOR_LOGIN_ENVIRONMENT)
+    });
+    if declarations.next() != Some("AGY_WSL_ENV_EXPORTS/u") || declarations.next().is_some() {
+        return Err(invalid.into());
+    }
+    let value = value.to_str().ok_or(invalid)?;
+    let exports = checked_vendor_exports(value)?;
+    Ok(VendorLoginEnvironment { exports: Some(exports), producer })
+}
+
+fn checked_vendor_exports(source: &str) -> Result<VendorLoginExports, String> {
+    let invalid = "invalid vendor WSL login environment exports";
+    if source.contains('\0') { return Err(invalid.into()); }
+    let mut remaining = source;
+    let mut names = std::collections::HashSet::new();
+    let mut routing_records = Vec::new();
+    loop {
+        let (name, value) = remaining.strip_prefix("export ").and_then(|line| line.split_once('='))
+            .ok_or(invalid)?;
+        let mut name_bytes = name.bytes();
+        if !name_bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+            || !name_bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || !names.insert(name)
+            || VENDOR_SKIPPED_LOGIN_EXPORTS.contains(&name) {
+            return Err(invalid.into());
+        }
+        let mut tail = value.strip_prefix('\'').ok_or(invalid)?;
+        loop {
+            let (_, after_quote) = tail.split_once('\'').ok_or(invalid)?;
+            // The producer escapes a literal quote as: close, escaped quote, reopen.
+            if let Some(reopened) = after_quote.strip_prefix("\\''") { tail = reopened; }
+            else { tail = after_quote; break; }
+        }
+        // Keep byte ranges of whole declarations, including their separator.
+        // The caller's actual transport is received only after this check.
+        let next = if tail.is_empty() { tail } else { tail.strip_prefix('\n').ok_or(invalid)? };
+        if matches!(name, "AG_WSLPROXY" | PROXY_VAR_NEW) {
+            routing_records.push(source.len() - remaining.len()..source.len() - next.len());
+        }
+        if tail.is_empty() {
+            return Ok(VendorLoginExports { source: source.to_owned(), routing_records });
+        }
+        remaining = next;
+    }
 }
 
 /// Session/launch owner supplies its independently validated, retained actual endpoint.
@@ -204,6 +320,85 @@ pub(crate) fn valid_launcher(launcher: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vendor_exports_use_only_the_recognized_transferred_carrier() {
+        let payload = "export FIXTURE='quote'\\''d\n$dollar'";
+        let valid = env(&[(VENDOR_LOGIN_ENVIRONMENT, payload),
+            ("WSLENV", "OTHER/u:AGY_WSL_ENV_EXPORTS/u")]);
+        let received = receive_vendor_login_environment(&valid, (true, ())).unwrap();
+        assert!(received.prepares_guest());
+        let mut command = Command::new("");
+        received.bind_child(&mut command, WslTransport::Disabled);
+        assert_eq!(command.get_envs().next(), Some((OsStr::new(VENDOR_LOGIN_ENVIRONMENT), Some(OsStr::new(payload)))));
+        for transfer in ["OTHER/u", "AGY_WSL_ENV_EXPORTS", "AGY_WSL_ENV_EXPORTS/p",
+            "AGY_WSL_ENV_EXPORTS/u:AGY_WSL_ENV_EXPORTS/u"] {
+            let invalid = env(&[(VENDOR_LOGIN_ENVIRONMENT, payload), ("WSLENV", transfer)]);
+            assert!(receive_vendor_login_environment(&invalid, (true, ())).is_err(), "{transfer}");
+        }
+    }
+
+    #[test]
+    fn both_vendor_hooks_keep_their_pins_with_and_without_a_carrier() {
+        let old_ambient = env(&[(VENDOR_LOGIN_ENVIRONMENT, "unrelated host value")]);
+        let new_carrier = env(&[(VENDOR_LOGIN_ENVIRONMENT, "export NOTE='fixture'"),
+            ("WSLENV", "AGY_WSL_ENV_EXPORTS/u")]);
+        for (imports, inherited, prepares_guest) in [
+            (false, &[][..], false), (false, old_ambient.as_slice(), false),
+            (true, &[][..], false), (true, new_carrier.as_slice(), true),
+        ] {
+            let held = std::rc::Rc::new(());
+            let received = receive_vendor_login_environment(inherited, (imports, held.clone())).unwrap();
+            assert_eq!(received.prepares_guest(), prepares_guest);
+            let mut command = Command::new("");
+            let spawn_pin = received.bind_child(&mut command, WslTransport::Disabled);
+            assert_eq!(command.get_envs().count(), usize::from(prepares_guest));
+            assert!(std::rc::Rc::ptr_eq(&spawn_pin, &held));
+        }
+    }
+
+    #[test]
+    fn vendor_exports_reject_shell_and_cannot_override_selected_transport() {
+        let payload = "export FIXTURE='literal; echo fixture'\nexport AG_WSLPROXY='ambient-gateway'\nexport AG_LS_PROXY='ambient-relay'";
+        assert_eq!(checked_vendor_exports(payload).unwrap().for_transport(WslTransport::Disabled), payload);
+        assert_eq!(checked_vendor_exports(payload).unwrap().for_transport(WslTransport::Gateway),
+            "export FIXTURE='literal; echo fixture'");
+        for invalid in [
+            "echo fixture", "export FIXTURE=unquoted", "export FIXTURE='value'; echo fixture",
+            "export FIXTURE='first'\nexport FIXTURE='second'", "export FIXTURE='unterminated",
+        ] {
+            assert!(checked_vendor_exports(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn vendor_exports_use_the_transport_received_after_carrier_validation() {
+        let payload = "export AG_WSLPROXY='fixture\nrelay'\nexport NOTE='kept\nvalue'\nexport AG_LS_PROXY='fixture'";
+        let inherited = env(&[(VENDOR_LOGIN_ENVIRONMENT, payload), ("WSLENV", "AGY_WSL_ENV_EXPORTS/u")]);
+        for (initial, actual, expected) in [
+            (WslTransport::Gateway, WslTransport::Disabled, payload),
+            (WslTransport::Disabled, WslTransport::Gateway, "export NOTE='kept\nvalue'"),
+            (WslTransport::Disabled, WslTransport::DesktopRelay, "export NOTE='kept\nvalue'"),
+        ] {
+            let received = receive_vendor_login_environment(&inherited, (true, initial)).unwrap();
+            let mut command = Command::new("");
+            let earlier_observation = received.bind_child(&mut command, actual);
+            assert_eq!(earlier_observation, initial);
+            assert_eq!(command.get_envs().next(),
+                Some((OsStr::new(VENDOR_LOGIN_ENVIRONMENT), Some(OsStr::new(expected)))));
+        }
+    }
+
+    #[test]
+    fn vendor_exports_keep_supported_shell_values_and_reject_upstream_exclusions() {
+        let payload = "export PATH='/fixture/bin'\nexport LANG='ru_RU.UTF-8'\nexport https_proxy='fixture'\n\
+            export FIXTURE_NOTE='first line\nquote'\\''d second line'";
+        assert_eq!(checked_vendor_exports(payload).unwrap().for_transport(WslTransport::Disabled), payload);
+        for excluded in VENDOR_SKIPPED_LOGIN_EXPORTS {
+            let input = format!("{payload}\nexport {excluded}='/different-fixture-home'");
+            assert!(checked_vendor_exports(&input).is_err(), "{excluded}");
+        }
+    }
     use std::os::windows::ffi::OsStringExt;
 
     fn endpoint() -> SocketAddrV4 {

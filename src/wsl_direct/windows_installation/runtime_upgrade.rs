@@ -709,6 +709,10 @@ fn optional_reference(slot: &CheckedPath, path: &Path) -> Result<Option<Evidence
 }
 
 fn receive_intent(slot: &CheckedPath, value: &EvidenceRef) -> Result<UpgradeIntent> {
+    receive_intent_with_history(slot, value).map(|(intent, _)| intent)
+}
+
+fn receive_intent_with_history(slot: &CheckedPath, value: &EvidenceRef) -> Result<(UpgradeIntent, Option<Current>)> {
     let intent: UpgradeIntent = decode(&reference(slot, value)?)?;
     let bytes = reference(slot, &intent.prior_current)?;
     let prior: Current = decode(&bytes)?;
@@ -726,7 +730,7 @@ fn receive_intent(slot: &CheckedPath, value: &EvidenceRef) -> Result<UpgradeInte
     {
         return Err("RecoveryRequired: runtime upgrade prior binding conflict".into());
     }
-    super::receive_settlement(slot, &prior)?;
+    let (_, _, vendor_deactivation_history) = receive_settlement_and_history(slot, &prior, None)?;
     let pristine = reference(slot, &intent.pristine)?;
     if let Some(record) = &intent.prior_applied {
         let prepared = desktop_hook::prepare_archive(&pristine).map_err(|e| e.to_string())?;
@@ -751,7 +755,7 @@ fn receive_intent(slot: &CheckedPath, value: &EvidenceRef) -> Result<UpgradeInte
     if prepared.bytes != reference(slot, &intent.candidate)? {
         return Err("RecoveryRequired: runtime upgrade candidate binding conflict".into());
     }
-    Ok(intent)
+    Ok((intent, vendor_deactivation_history))
 }
 
 pub(super) fn pending_enrollment_current(slot: &CheckedPath, operation: &Operation,
@@ -1370,7 +1374,7 @@ pub(super) fn receive_settled(
     slot: &CheckedPath,
     current: &Current,
     outcome: &UpgradeOutcome,
-) -> Result<(TargetState, Option<archive_install::AppliedArchive>)> {
+) -> Result<(TargetState, Option<archive_install::AppliedArchive>, Option<Current>)> {
     let (slot_id, id, value) = match outcome {
         UpgradeOutcome::Applied {
             slot_id,
@@ -1394,9 +1398,10 @@ pub(super) fn receive_settled(
     if current.schema != 3 || *slot_id != current.slot_id {
         return Err("runtime settlement identity conflict".into());
     }
+    let mut vendor_deactivation_history = None;
     let (result, deployment, mode) = match outcome {
         UpgradeOutcome::Applied { steps, .. } => {
-            let intent = receive_intent(slot, value)?;
+            let (intent, history) = receive_intent_with_history(slot, value)?;
             if intent.operation_id != *id
                 || steps.len() != if intent.prior_applied.is_some() { 2 } else { 1 }
             {
@@ -1445,6 +1450,7 @@ pub(super) fn receive_settled(
             {
                 return Err("runtime ultimate original/result conflict".into());
             }
+            vendor_deactivation_history = history;
             (
                 applied,
                 Some(intent.proposed_runtime_deployment),
@@ -1452,7 +1458,7 @@ pub(super) fn receive_settled(
             )
         }
         UpgradeOutcome::NoNativeCall { failure, .. } => {
-            let intent = receive_intent(slot, value)?;
+            let (intent, history) = receive_intent_with_history(slot, value)?;
             if intent.operation_id != *id
                 || operation_dir(slot, value)? != operation_dir(slot, failure)?
             {
@@ -1463,6 +1469,7 @@ pub(super) fn receive_settled(
             if current.clean_predecessors_sha256 != prior.clean_predecessors_sha256 {
                 return Err("RecoveryRequired: no-call result changed the retained clean enrollment obligation".into());
             }
+            vendor_deactivation_history = history;
             let target = prior
                 .settled
                 .as_ref()
@@ -1540,7 +1547,7 @@ pub(super) fn receive_settled(
     {
         return Err("runtime settlement Current binding conflict".into());
     }
-    Ok((result.target, result.applied))
+    Ok((result.target, result.applied, vendor_deactivation_history))
 }
 
 fn publish_result<W: MaintenanceWindow>(
@@ -1742,6 +1749,10 @@ fn retained_deployment(slot: &CheckedPath, current: &Current) -> Result<Option<R
             Ok(Some(
                 receive_intent(slot, &rollback.upgrade_intent)?.proposed_runtime_deployment,
             ))
+        }
+        Settlement::VendorDeactivation(outcome) => {
+            let (_, prior) = receive_vendor_deactivation_settlement(slot, current, &outcome)?;
+            Ok(Some(prior.runtime_deployment.received()?.clone()))
         }
         Settlement::Outcome(outcome) if current.mode == Mode::SettledReverted => {
             let intent: Intent = decode(&reference(slot, &outcome.intent)?)?;
@@ -2609,4 +2620,4 @@ thread_local! {
 
 #[cfg(test)]
 #[path = "runtime_upgrade_tests.rs"]
-mod tests;
+pub(super) mod tests;

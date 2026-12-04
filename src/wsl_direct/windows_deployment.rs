@@ -721,27 +721,6 @@ pub(super) fn observe_explicit_rollback_provider(
     Ok(selection)
 }
 
-/// Select a candidate for caller confirmation during explicit WSL recovery.
-/// The process snapshot supplies a locator. The normal signed receiver still
-/// qualifies the file and produces the only receipt accepted by rollback.
-pub(super) fn observe_running_rollback_provider(
-    bound: &BoundInstallation,
-) -> Result<ExplicitRollbackProviderSelection> {
-    bound.require_desktop_anchor()?;
-    let StaleRollbackCarrier { data, bytes, provider, .. } = receive_stale_rollback_carrier()?;
-    let leaf = provider.as_path().file_name().ok_or("saved provider image leaf unavailable")?;
-    let candidate = super::process_identity::pick_process_executable(leaf)?;
-    let executable = WindowsExecutablePath::parse(candidate.as_path().as_os_str())?;
-    let selection = observe_explicit_rollback_provider(bound, &executable)?;
-    candidate.recheck()?;
-    data.recheck()?;
-    require_provider_candidate_identity(&candidate.native_id(), &selection.provider_id)?;
-    if data.native_id() != selection.data_id || hash(&bytes) != selection.data_digest {
-        return Err("CurrentChanged: rollback DATA changed during provider selection".into());
-    }
-    Ok(selection)
-}
-
 fn require_provider_candidate_identity(pinned: &NativeObjectId, qualified: &NativeObjectId) -> Result<()> {
     if pinned != qualified {
         return Err("CurrentChanged: running rollback provider file differs from the qualified candidate".into());

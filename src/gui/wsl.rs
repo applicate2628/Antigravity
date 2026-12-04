@@ -212,7 +212,7 @@ fn wsl_options(wsl: &WslStatus, worker: &crate::ops::Worker, ui: &mut egui::Ui) 
             WslRefreshOutcome::Failed => "не удалось",
             WslRefreshOutcome::Unconfirmed => "не подтверждено",
         };
-        ui.label(format!("Обновление списка №{}: {outcome}", result.attempt));
+        ui.label(format!("Обновление списка: {outcome}"));
     } else if show_configuration
         && wsl.registration_freshness != RegistrationFreshness::Unobserved
         && !wsl.distributions.is_empty()
@@ -426,7 +426,7 @@ mod tests {
         assert_labels(
             &problem("WSL недоступна.", Failed),
             &worker,
-            &["WSL", "Обновить список", "WSL: WSL недоступна.", "Обновление списка №1: не удалось"],
+            &["WSL", "Обновить список", "WSL: WSL недоступна.", "Обновление списка: не удалось"],
         );
         assert_labels(
             &problem("Операция WSL завершилась с ошибкой. Подробности — в журнале.", Failed),
@@ -435,28 +435,30 @@ mod tests {
                 "WSL",
                 "Обновить список",
                 "WSL: Операция WSL завершилась с ошибкой. Подробности — в журнале.",
-                "Обновление списка №1: не удалось",
+                "Обновление списка: не удалось",
             ],
         );
         assert_labels(
             &problem("Поиск WSL отменён.", Cancelled),
             &worker,
-            &["WSL", "Обновить список", "WSL: Поиск WSL отменён.", "Обновление списка №1: отменено"],
+            &["WSL", "Обновить список", "WSL: Поиск WSL отменён.", "Обновление списка: отменено"],
         );
-        assert_labels(
-            &WslStatus {
-                registration_freshness: RegistrationFreshness::Current,
-                refresh_result: receipt(Completed),
-                ..WslStatus::default()
-            },
-            &worker,
-            &[
-                "WSL",
-                "Обновить список",
-                "Дистрибутивы WSL не найдены.",
-                "Обновление списка №1: завершено",
-            ],
-        );
+        for attempt in [1, 3] {
+            assert_labels(
+                &WslStatus {
+                    registration_freshness: RegistrationFreshness::Current,
+                    refresh_result: Some(WslRefreshResult { attempt, outcome: Completed }),
+                    ..WslStatus::default()
+                },
+                &worker,
+                &[
+                    "WSL",
+                    "Обновить список",
+                    "Дистрибутивы WSL не найдены.",
+                    "Обновление списка: завершено",
+                ],
+            );
+        }
         assert_labels(
             &WslStatus {
                 registration_freshness: RegistrationFreshness::Current,
@@ -468,7 +470,7 @@ mod tests {
                 "WSL",
                 "Обновить список",
                 "WSL: Не удалось проверить состояние запуска. Подробности — в журнале.",
-                "Обновление списка №1: не подтверждено",
+                "Обновление списка: не подтверждено",
                 "Fixture B: Состояние запуска не подтверждено",
             ],
         );

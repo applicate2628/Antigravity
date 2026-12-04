@@ -163,13 +163,17 @@ fn synthetic_saved_deployment_desktop() -> (PathBuf, PathBuf, PathBuf, PathBuf) 
 }
 
 fn create_synthetic_desktop(desktop: &Path) -> PathBuf {
+    create_synthetic_desktop_with_archive(desktop, &desktop_hook::desktop_layout_fixture()).unwrap()
+}
+
+pub(super) fn create_synthetic_desktop_with_archive(desktop: &Path, bytes: &[u8]) -> Result<PathBuf> {
     let resources = desktop.join("resources");
-    create_private_dir(desktop).unwrap();
-    create_private_dir(&resources).unwrap();
+    create_private_dir(desktop)?;
+    create_private_dir(&resources)?;
     let anchor = desktop.join("Antigravity.exe");
-    write_private(&anchor, b"MZ synthetic Desktop, never executed").unwrap();
-    write_private(&resources.join("app.asar"), &desktop_hook::desktop_layout_fixture()).unwrap();
-    anchor
+    write_private(&anchor, b"MZ synthetic Desktop, never executed")?;
+    write_private(&resources.join("app.asar"), bytes)?;
+    Ok(anchor)
 }
 
 #[test]

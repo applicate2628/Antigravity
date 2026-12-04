@@ -18,17 +18,43 @@ pub(super) fn pristine_hook_fixture() -> Vec<u8> {
 
 #[cfg(test)]
 pub(super) fn pristine_desktop_layout_fixture() -> Vec<u8> {
-    let pristine = pristine_hook_fixture();
-    let archive::Archive { mut tree, data, .. } = archive::Archive::parse(&pristine).unwrap();
-    let main = b"// synthetic Desktop entry";
-    tree["files"]["dist"]["files"]["main.js"] = tests::file(main, data.len(), 32);
+    with_fixture_desktop_entries(&pristine_hook_fixture(), &[("main.js", b"// synthetic Desktop entry")])
+}
+
+#[cfg(test)]
+pub(super) fn pristine_desktop_238_fixture() -> Vec<u8> {
+    with_fixture_desktop_entries(&tests::hook_fixture("2.38.0", &tests::wsl_env_producer()), &[
+        ("main.js", b"// synthetic Desktop entry"),
+        ("wsl.js", ENV_CARRIER.as_bytes()),
+    ])
+}
+
+#[cfg(test)]
+fn with_fixture_desktop_entries(pristine: &[u8], entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let archive::Archive { mut tree, data, .. } = archive::Archive::parse(pristine).unwrap();
     let mut payload = data.to_vec();
-    payload.extend_from_slice(main);
+    for (name, bytes) in entries {
+        tree["files"]["dist"]["files"][*name] = tests::file(bytes, payload.len(), 32);
+        payload.extend_from_slice(bytes);
+    }
     archive::encode(&tree, &payload).unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn vendor_deactivation_archive_fixture(source: &[u8]) -> Vec<u8> {
+    let pristine = pristine_desktop_layout_fixture();
+    archive::Archive::parse(&pristine).unwrap().replace(MEMBER, source).unwrap()
 }
 
 const MEMBER: &str = "dist/languageServer.js";
 const ORIGINAL: &str = r#"            spawnArgs = (0, wsl_1.wslShellArgs)(wsl.distro, `ANTIGRAVITY_VSCODE_HOST=1 exec "${wsl.binaryPath}" "$@"`, args);"#;
+const ENV_BOOTSTRAP: &str = r#"            const wslBootstrap = wslEnvExports
+                ? `eval "$${wsl_1.WSL_ENV_EXPORTS_VAR}"; unset ${wsl_1.WSL_ENV_EXPORTS_VAR}; ANTIGRAVITY_VSCODE_HOST=1 exec "${wsl.binaryPath}" "$@"`
+                : `ANTIGRAVITY_VSCODE_HOST=1 exec "${wsl.binaryPath}" "$@"`;"#;
+const ENV_TERMINAL: &str = "            spawnArgs = (0, wsl_1.wslShellArgs)(wsl.distro, wslBootstrap, args);";
+const WSL_IMPORT: &str = "const wsl_1 = require(\"./wsl\");";
+const ENV_CARRIER: &str = "exports.WSL_ENV_EXPORTS_VAR = 'AGY_WSL_ENV_EXPORTS';";
+const ENV_CARRIER_DECLARATION: &str = "exports.WSL_ENV_EXPORTS_VAR = exports.WSL_LS_VERSION_ENV";
 const HOOK: &str = r#"            const agWslLauncher = process.env.AG_WSL_LAUNCHER;
             if (agWslLauncher === undefined) {
                 spawnArgs = (0, wsl_1.wslShellArgs)(wsl.distro, `ANTIGRAVITY_VSCODE_HOST=1 exec "${wsl.binaryPath}" "$@"`, args);
@@ -60,6 +86,7 @@ pub struct ArchiveInspection {
     pub digest: String,
     /// Prepared means the recognized pristine producer is ready to prepare.
     pub hook_status: HookStatus,
+    pub(crate) vendor_login_environment: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -99,19 +126,22 @@ impl From<String> for HookError {
 struct LexicalAnchors {
     code: std::collections::HashSet<usize>,
     reserved: bool,
+    vendor_bootstraps: usize,
 }
 
 fn lexical_anchors(text: &str) -> Result<LexicalAnchors, HookError> {
     use ress::tokens::{Keyword, Token};
     let mut code = std::collections::HashSet::new();
     let mut reserved = false;
+    let mut vendor_bootstraps = 0;
     for item in ress::Scanner::new(text) {
         let item = item.map_err(|error| HookError(format!("producer-unsupported: JavaScript lexing: {error}")))?;
         match item.token {
             Token::Ident(ident) => {
                 let value: &str = ident.as_ref();
-                if value == "spawnArgs" { code.insert(item.span.start); }
-                if ["agWslLauncher", "AG_WSL_LAUNCHER", "agWslSource"].contains(&value) { reserved = true; }
+                if matches!(value, "spawnArgs" | "exports") { code.insert(item.span.start); }
+                if ["agWslLauncher", "agWslTerminal", "AG_WSL_LAUNCHER", "agWslSource"].contains(&value) { reserved = true; }
+                if value == "wslBootstrap" { vendor_bootstraps += 1; }
             }
             Token::Keyword(Keyword::Const(_)) => { code.insert(item.span.start); }
             Token::String(value) => {
@@ -121,7 +151,7 @@ fn lexical_anchors(text: &str) -> Result<LexicalAnchors, HookError> {
             _ => {}
         }
     }
-    Ok(LexicalAnchors { code, reserved })
+    Ok(LexicalAnchors { code, reserved, vendor_bootstraps })
 }
 
 fn code_occurrences(text: &str, needle: &str, anchors: &LexicalAnchors) -> Vec<usize> {
@@ -130,35 +160,83 @@ fn code_occurrences(text: &str, needle: &str, anchors: &LexicalAnchors) -> Vec<u
         anchors.code.contains(&(index + leading)).then_some(index)).collect()
 }
 
-fn transform(source: &[u8], profile: HookProfile<'_>) -> Result<(HookStatus, Vec<u8>), HookError> {
+fn transform(source: &[u8], profile: HookProfile<'_>) -> Result<(HookStatus, Vec<u8>, bool), HookError> {
     let text = std::str::from_utf8(source)
         .map_err(|_| HookError("producer-unsupported: non-UTF8 member".into()))?;
-    let hook = match profile {
+    let plain_hook = match profile {
         HookProfile::Legacy => HOOK.to_owned(),
         HookProfile::GuiHost(host) => gui_hook(host)?,
     };
+    let env_original = format!("{ENV_BOOTSTRAP}\n{ENV_TERMINAL}");
+    let env_hook = match profile {
+        HookProfile::Legacy => format!(r#"{ENV_BOOTSTRAP}
+            const agWslLauncher = process.env.AG_WSL_LAUNCHER;
+            if (agWslLauncher === undefined) {{
+    {ENV_TERMINAL}
+            }} else {{
+                if (!agWslLauncher.startsWith('/') || /[\x00\r\n]/.test(agWslLauncher)) {{
+                    throw new Error('AG_WSL_LAUNCHER must be a nonempty absolute Linux path');
+                }}
+                const agWslTerminal = `ANTIGRAVITY_VSCODE_HOST=1 exec "${{wsl.binaryPath}}" "$@"`;
+                spawnArgs = (0, wsl_1.wslShellArgs)(wsl.distro, wslBootstrap.slice(0, -agWslTerminal.length) + `agWslLauncher="$1"; shift; ANTIGRAVITY_VSCODE_HOST=1 exec "$agWslLauncher" "${{wsl.binaryPath}}" "$@"`, [agWslLauncher, ...args]);
+            }}"#),
+        HookProfile::GuiHost(_) => format!("{ENV_BOOTSTRAP}\n{plain_hook}"),
+    };
     let anchors = lexical_anchors(text)?;
-    let known = code_occurrences(text, &hook, &anchors);
     let legacy = code_occurrences(text, HOOK, &anchors);
-    if known.len() > 1 || legacy.len() > 1 || (!legacy.is_empty() && !matches!(profile, HookProfile::Legacy)) {
+    if legacy.len() > 1 || (!legacy.is_empty() && !matches!(profile, HookProfile::Legacy)) {
         return Err(HookError("producer-conflict: mixed or duplicate hooks".into()));
     }
-    // A legacy hook contains ORIGINAL itself. Remove the entire recognized
-    // hook first, then check the resulting producer for a single target and
-    // any partial, foreign-host, or mixed hook marker.
+    // The full environment form contains the plain GUI hook. Recognize it
+    // first and check the restored producer for any other hook markers.
+    let forms = [(env_original.as_str(), env_hook.as_str(), true), (ORIGINAL, plain_hook.as_str(), false)];
+    let mut applied = false;
     let mut pristine = text.to_owned();
-    if let Some(&offset) = known.first() { pristine.replace_range(offset..offset + hook.len(), ORIGINAL); }
+    for (original, hook, _) in forms {
+        let hits = code_occurrences(text, hook, &anchors);
+        if hits.len() > 1 { return Err(HookError("producer-conflict: mixed or duplicate hooks".into())); }
+        if let Some(&offset) = hits.first() {
+            pristine.replace_range(offset..offset + hook.len(), original);
+            applied = true;
+            break;
+        }
+    }
     let pristine_anchors = lexical_anchors(&pristine)?;
-    let targets = code_occurrences(&pristine, ORIGINAL, &pristine_anchors);
-    if targets.len() != 1 || pristine_anchors.reserved {
+    let mut selected = None;
+    for (original, hook, uses_env) in forms {
+        for offset in code_occurrences(&pristine, original, &pristine_anchors) {
+            if selected.replace((offset, original, hook, uses_env)).is_some() {
+                return Err(HookError("producer-conflict: unrecognized, partial, or ambiguous hook".into()));
+            }
+        }
+    }
+    let Some((offset, original, hook, uses_env)) = selected else {
+        return Err(HookError("producer-conflict: unrecognized, partial, or ambiguous hook".into()));
+    };
+    if pristine_anchors.reserved
+        || pristine_anchors.vendor_bootstraps != (if uses_env { 2 } else { 0 })
+        || (uses_env && code_occurrences(&pristine, WSL_IMPORT, &pristine_anchors).len() != 1) {
         return Err(HookError("producer-conflict: unrecognized, partial, or ambiguous hook".into()));
     }
-    if !known.is_empty() { Ok((HookStatus::AlreadyApplied, source.to_vec())) }
+    if applied { Ok((HookStatus::AlreadyApplied, source.to_vec(), uses_env)) }
     else {
-        let offset = targets[0];
-        pristine.replace_range(offset..offset + ORIGINAL.len(), &hook);
-        Ok((HookStatus::Prepared, pristine.into_bytes()))
+        pristine.replace_range(offset..offset + original.len(), hook);
+        Ok((HookStatus::Prepared, pristine.into_bytes(), uses_env))
     }
+}
+
+fn check_vendor_login_carrier(archive: &archive::Archive<'_>, uses_env: bool) -> Result<(), HookError> {
+    if !uses_env { return Ok(()); }
+    let script = std::str::from_utf8(archive.member("dist/wsl.js")?)
+        .map_err(|_| HookError("producer-unsupported: non-UTF8 WSL carrier owner".into()))?;
+    let anchors = lexical_anchors(script)?;
+    let declarations = code_occurrences(script, ENV_CARRIER_DECLARATION, &anchors).len();
+    if code_occurrences(script, ENV_CARRIER, &anchors).len() != 1
+        || declarations > 1
+        || code_occurrences(script, "exports.WSL_ENV_EXPORTS_VAR =", &anchors).len() != declarations + 1 {
+        return Err(HookError("producer-conflict: unrecognized WSL login environment carrier".into()));
+    }
+    Ok(())
 }
 
 fn version(archive: &archive::Archive<'_>) -> Result<String, HookError> {
@@ -185,6 +263,16 @@ pub(crate) fn require_no_unowned_wsl_hook(input: &[u8]) -> Result<(), HookError>
     Ok(())
 }
 
+/// Deactivation requires the recognized packaged producer and its actual
+/// packed launch member. Unknown or unpacked producers provide no evidence.
+pub(super) fn require_vendor_archive_without_wsl_hook(input: &[u8]) -> Result<(), HookError> {
+    let archive = archive::Archive::parse(input)?;
+    version(&archive)?;
+    let member = archive.member(MEMBER)
+        .map_err(|error| HookError(format!("WSL hook absence cannot be confirmed: {error}")))?;
+    require_no_unowned_wsl_script(member)
+}
+
 pub(crate) fn require_no_unowned_wsl_script(member: &[u8]) -> Result<(), HookError> {
     let script = std::str::from_utf8(member)
         .map_err(|_| HookError("WSL hook ownership is unknown for a non-UTF8 producer".into()))?;
@@ -197,18 +285,20 @@ pub(crate) fn require_no_unowned_wsl_script(member: &[u8]) -> Result<(), HookErr
 pub fn inspect_archive(input: &[u8]) -> Result<ArchiveInspection, HookError> {
     let archive = archive::Archive::parse(input)?;
     let version = version(&archive)?;
-    let (hook_status, _) = transform(archive.member(MEMBER)?, HookProfile::Legacy)?;
+    let (hook_status, _, vendor_login_environment) = transform(archive.member(MEMBER)?, HookProfile::Legacy)?;
+    check_vendor_login_carrier(&archive, vendor_login_environment)?;
     Ok(ArchiveInspection {
         version,
         digest: archive::digest(input),
         hook_status,
+        vendor_login_environment,
     })
 }
 
 pub fn prepare_archive(input: &[u8]) -> Result<PreparedArchive, HookError> {
     let source = archive::Archive::parse(input)?;
     let version = version(&source)?;
-    let (hook_status, replacement) = transform(source.member(MEMBER)?, HookProfile::Legacy)?;
+    let (hook_status, replacement, _) = transform(source.member(MEMBER)?, HookProfile::Legacy)?;
     let bytes = if hook_status == HookStatus::AlreadyApplied {
         input.to_vec()
     } else {
@@ -249,7 +339,7 @@ fn gui_hook(host: &str) -> Result<String, HookError> {
 pub(crate) fn prepare_gui_archive(input: &[u8], host: &str) -> Result<PreparedArchive, HookError> {
     let source = archive::Archive::parse(input)?;
     let version = version(&source)?;
-    let (hook_status, replacement) = transform(source.member(MEMBER)?, HookProfile::GuiHost(host))?;
+    let (hook_status, replacement, _) = transform(source.member(MEMBER)?, HookProfile::GuiHost(host))?;
     let bytes = if hook_status == HookStatus::AlreadyApplied { input.to_vec() }
         else { source.replace(MEMBER, &replacement)? };
     if inspect_gui_archive(&bytes, host)?.hook_status != HookStatus::AlreadyApplied {
@@ -262,11 +352,12 @@ pub(crate) fn prepare_gui_archive(input: &[u8], host: &str) -> Result<PreparedAr
 pub(crate) fn inspect_gui_archive(input: &[u8], host: &str) -> Result<ArchiveInspection, HookError> {
     let source = archive::Archive::parse(input)?;
     let version = version(&source)?;
-    let (hook_status, _) = transform(source.member(MEMBER)?, HookProfile::GuiHost(host))?;
+    let (hook_status, _, vendor_login_environment) = transform(source.member(MEMBER)?, HookProfile::GuiHost(host))?;
+    check_vendor_login_carrier(&source, vendor_login_environment)?;
     if hook_status != HookStatus::AlreadyApplied {
         return Err(HookError("producer-unsupported: runtime hook not applied".into()));
     }
-    Ok(ArchiveInspection { version, digest: archive::digest(input), hook_status })
+    Ok(ArchiveInspection { version, digest: archive::digest(input), hook_status, vendor_login_environment })
 }
 
 pub(crate) fn gui_member_digest(input: &[u8], host: &str) -> Result<String, HookError> {
@@ -279,6 +370,22 @@ pub(crate) fn gui_member_digest(input: &[u8], host: &str) -> Result<String, Hook
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn vendor_deactivation_requires_the_recognized_packed_launch_member() {
+        let fixture = pristine_desktop_layout_fixture();
+        require_vendor_archive_without_wsl_hook(&fixture).unwrap();
+        let fixture = vendor_deactivation_archive_fixture(b"const relocatedVendorLaunch = true;");
+        require_vendor_archive_without_wsl_hook(&fixture).unwrap();
+        assert!(inspect_archive(&fixture).is_err());
+        let archive::Archive { mut tree, data, .. } = archive::Archive::parse(&fixture).unwrap();
+        let dist = tree["files"]["dist"]["files"].as_object_mut().unwrap();
+        let producer = dist.remove("languageServer.js").unwrap();
+        dist.insert("unknownProducer.js".into(), producer);
+        let missing = archive::encode(&tree, data).unwrap();
+        assert!(require_vendor_archive_without_wsl_hook(&missing).unwrap_err().to_string()
+            .contains("WSL hook absence cannot be confirmed"));
+    }
 
     #[test]
     fn gui_host_path_is_one_json_literal_and_server_argv_stays_opaque() {
@@ -337,6 +444,59 @@ mod tests {
         let mut data = package;
         data.extend_from_slice(source);
         archive::encode(&tree, &data).unwrap()
+    }
+
+    pub(super) fn wsl_env_producer() -> String {
+        let exec = r#"ANTIGRAVITY_VSCODE_HOST=1 exec "${wsl.binaryPath}" "$@""#;
+        format!(r#"// Synthetic launcher: exercise only the two bootstrap shapes.
+const wsl_1 = require("./wsl");
+        if (wsl) {{
+            const wslBootstrap = wslEnvExports
+                ? `eval "$${{wsl_1.WSL_ENV_EXPORTS_VAR}}"; unset ${{wsl_1.WSL_ENV_EXPORTS_VAR}}; {exec}`
+                : `{exec}`;
+            spawnArgs = (0, wsl_1.wslShellArgs)(wsl.distro, wslBootstrap, args);
+        }}"#)
+    }
+
+    #[test]
+    fn desktop_238_hook_preserves_exact_preimage_and_rejects_mixed_producers() {
+        let input = pristine_desktop_238_fixture();
+        let host = r"C:\fixture\runtime.exe";
+        assert_eq!(inspect_archive(&input).unwrap().hook_status, HookStatus::Prepared);
+        assert!(inspect_archive(&input).unwrap().vendor_login_environment);
+        for profile in [HookProfile::GuiHost(host), HookProfile::Legacy] {
+            let prepared = prepare_profile(&input, profile).unwrap();
+            assert_eq!(prepared.hook_status, HookStatus::Prepared);
+            let current = prepare_profile(&prepared.bytes, profile).unwrap();
+            assert_eq!(current.hook_status, HookStatus::AlreadyApplied);
+            assert_eq!(current.bytes, prepared.bytes);
+            assert!(inspect_profile(&current.bytes, profile).unwrap().vendor_login_environment);
+            assert!(require_no_unowned_wsl_hook(&current.bytes).is_err());
+            let candidate = archive::Archive::parse(&current.bytes).unwrap();
+            let source = std::str::from_utf8(candidate.member(MEMBER).unwrap()).unwrap();
+            assert_eq!(source.matches(ENV_BOOTSTRAP).count(), 1);
+            if matches!(profile, HookProfile::Legacy) {
+                assert!(source.contains(ENV_TERMINAL));
+                assert!(source.contains("wslBootstrap.slice(0, -agWslTerminal.length)"));
+            }
+            let partial = source.replacen("const wslBootstrap = wslEnvExports", "const wslBootstrap = fixtureOther", 1);
+            let partial = archive::Archive::parse(&current.bytes).unwrap()
+                .replace(MEMBER, partial.as_bytes()).unwrap();
+            assert!(prepare_profile(&partial, profile).is_err());
+            let pristine = archive::Archive::parse(&input).unwrap();
+            let restored = candidate.replace(MEMBER, pristine.member(MEMBER).unwrap()).unwrap();
+            assert_eq!(restored, input);
+        }
+
+        let script = wsl_env_producer();
+        for mixed in [format!("{script}\n{ORIGINAL}"), format!("{script}\n{script}"),
+            format!("{script}\nconst agWslSource = null;")] {
+            assert!(prepare_gui_archive(&hook_fixture("2.38.0", &mixed), host).is_err());
+        }
+        let archive = archive::Archive::parse(&input).unwrap();
+        let wrong_carrier = archive.replace("dist/wsl.js", b"exports.WSL_ENV_EXPORTS_VAR = 'fixture-other';")
+            .unwrap();
+        assert!(prepare_gui_archive(&wrong_carrier, host).is_err());
     }
 
     #[test]

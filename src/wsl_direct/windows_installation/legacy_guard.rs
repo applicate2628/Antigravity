@@ -39,9 +39,9 @@ impl LegacyNativeWrite {
 }
 
 pub(crate) fn admit_legacy_write(path: &Path) -> Result<LegacyNativeWrite> {
-    admit_write(path, None, false)
+    admit_write(path, None, false, None)
 }
-pub(crate) fn canonical_installed(path: &Path) -> Result<bool> { Ok(admit_write(path, None, true)?.canonical) }
+pub(crate) fn canonical_installed(path: &Path) -> Result<bool> { Ok(admit_write(path, None, true, None)?.canonical) }
 type NativeSelection = (fn(&Path) -> Vec<PathBuf>, fn(&BoundInstallation) -> Result<Option<AncestorAccessContext>>);
 #[cfg(test)]
 thread_local! {
@@ -49,7 +49,13 @@ thread_local! {
 }
 pub(crate) fn admit_native_binary(path: &Path, selected: fn(&Path) -> Vec<PathBuf>,
     receive_context: fn(&BoundInstallation) -> Result<Option<AncestorAccessContext>>) -> Result<LegacyNativeWrite> {
-    admit_write(path, Some((selected, receive_context)), false)
+    admit_write(path, Some((selected, receive_context)), false, None)
+}
+
+pub(crate) fn admit_native_binary_for_rollback(path: &Path, selected: fn(&Path) -> Vec<PathBuf>,
+    receive_context: fn(&BoundInstallation) -> Result<Option<AncestorAccessContext>>,
+    expected: &ApplyCurrentObservation) -> Result<LegacyNativeWrite> {
+    admit_write(path, Some((selected, receive_context)), false, Some(expected))
 }
 
 pub(super) fn match_slot_directory(received: &ReceivedSlotCurrent, target: &CheckedPath) -> Result<(bool, bool)> {
@@ -67,7 +73,8 @@ pub(super) fn match_slot_directory(received: &ReceivedSlotCurrent, target: &Chec
     Ok((same_locator, same_native))
 }
 
-fn admit_write(path: &Path, native: Option<NativeSelection>, inspect: bool) -> Result<LegacyNativeWrite> {
+fn admit_write(path: &Path, native: Option<NativeSelection>, inspect: bool,
+    rollback: Option<&ApplyCurrentObservation>) -> Result<LegacyNativeWrite> {
     #[cfg(test)]
     let reverse_slots = TEST_REVERSE_NEXT_SLOT_SCAN.with(|value| value.replace(false));
     let parent_path = match fs::symlink_metadata(NativeFsPath::from_path(path)?.as_path()) {
@@ -91,7 +98,12 @@ fn admit_write(path: &Path, native: Option<NativeSelection>, inspect: bool) -> R
     let namespace = product.join(INSTALLATIONS_NAMESPACE);
     for directory in [&product, &namespace] {
         match fs::symlink_metadata(NativeFsPath::from_path(directory)?.as_path()) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(LegacyNativeWrite { _lease: lease, _pins: pins, bound: None, expected: None, _target: target, canonical: false }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if rollback.is_some() {
+                    return Err("CurrentChanged: expected canonical rollback namespace is absent".into());
+                }
+                return Ok(LegacyNativeWrite { _lease: lease, _pins: pins, bound: None, expected: None, _target: target, canonical: false });
+            }
             Err(error) => return Err(io("canonical namespace observation", error)),
             Ok(_) => {
                 let pin = CheckedPath::open(directory, PathKind::Directory, PathPurpose::Review)?;
@@ -164,6 +176,9 @@ fn admit_write(path: &Path, native: Option<NativeSelection>, inspect: bool) -> R
         return Err("MaintenanceRequired: canonical slot was superseded".into());
     }
     let Some(slot) = selected_slot else {
+        if rollback.is_some() {
+            return Err("CurrentChanged: expected canonical rollback slot is absent".into());
+        }
         return Ok(LegacyNativeWrite { _lease: lease, _pins: pins, bound: None, expected: None, _target: target, canonical: false });
     };
     // Every slot's protected objects have been checked while holding the
@@ -182,9 +197,20 @@ fn admit_write(path: &Path, native: Option<NativeSelection>, inspect: bool) -> R
         return Err("MaintenanceRequired: canonical WSL installation must use its common maintenance owner; legacy archive write refused".into());
     };
     let slot_lease = Lease::acquire(&slot, "wsl_slot_v2")?;
-    let (fresh, _) = receive_current(&slot)?;
+    let (fresh, current_digest) = receive_current(&slot)?;
     fresh.require_operation_authority()?;
     if matches!(fresh.mode, Mode::Bootstrap | Mode::Pending) { return Err("RecoveryRequired: canonical native work requires settled Current".into()); }
+    if let Some(expected) = rollback {
+        if &settled_apply_current(&fresh, &current_digest)? != expected {
+            return Err("CurrentChanged: canonical rollback settlement differs before native write".into());
+        }
+        let current = CheckedPath::open(&slot.path.join("current.json"), PathKind::File, PathPurpose::Review)?;
+        private(&current.file)?;
+        if hash(&current.read_snapshot()?) != current_digest {
+            return Err("CurrentChanged: canonical rollback bytes differ before native write".into());
+        }
+        pins.push(current);
+    }
     let root_path = pins[0].path.ancestors().find_map(|path| {
         CheckedPath::open(path, PathKind::Directory, PathPurpose::Source).ok()
             .filter(|pin| pin.object == fresh.binding.root).map(|pin| pin.path)
@@ -195,6 +221,11 @@ fn admit_write(path: &Path, native: Option<NativeSelection>, inspect: bool) -> R
     bound.revalidate_context()?;
     let actual_binding = bound.binding()?;
     if actual_binding != fresh.binding { return Err("UpdatePending: canonical native installation incarnation differs".into()); }
+    if rollback.is_some() {
+        let archive = pin_desktop_archive_for_readback(&bound)?;
+        require_reverted_desktop_held(&bound, &slot, &fresh)?;
+        pins.push(archive);
+    }
     let target = target.ok_or("native target pin absent")?;
     // Basename selection cannot authorize an alias of an existing script
     // owned by the JS patcher. Only NotFound means optional absence.

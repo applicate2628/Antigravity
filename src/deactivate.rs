@@ -97,7 +97,7 @@ fn run_rollback(manual: &[PathBuf],
     #[cfg(windows)]
     let wsl = strict.as_ref().and_then(|(_, saved)| {
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        match crate::wsl_runtime::revert_installed_wsl(settings, saved, &cancel) {
+        match crate::wsl_runtime::deactivate_installed_wsl(settings, saved, &cancel) {
             Ok(rollback) => {
                 errors.extend(wsl_rollback_errors(&rollback));
                 Some(rollback)
@@ -470,7 +470,7 @@ fn revert_windows_target(target: WindowsRollbackTarget, blocked: &[CheckedPath],
         }
 
         owner::require_legacy_native_only(&root)?;
-        {
+        let current = {
             let layout = crate::receive_installation_layout(inst)?;
             if layout.kind != crate::InstallationKind::Desktop {
                 return Err("MaintenanceRequired: canonical root is no longer a Desktop".into());
@@ -479,12 +479,14 @@ fn revert_windows_target(target: WindowsRollbackTarget, blocked: &[CheckedPath],
             if let Some(context) = receive_saved_context(&bound)? { bound.attach_ancestor_context(context)?; }
             let current = owner::observe_apply_current(&bound)?;
             owner::require_reverted_desktop_for_native_rollback(&bound, &current)?;
-        }
+            current
+        };
 
         let binaries = crate::patch_binary::binary_targets(inst);
         let mut reverted = crate::elevate::Reverted::default();
         for (label, result) in crate::patch_binary::unpatch_binaries_with_admission(binaries.clone(), |binary| {
-            let admitted = owner::admit_native_binary(binary, crate::patch_binary::binary_targets, receive_saved_context)?;
+            let admitted = owner::admit_native_binary_for_rollback(
+                binary, crate::patch_binary::binary_targets, receive_saved_context, &current)?;
             admitted.require_target_within(&root)?;
             Ok(admitted)
         }) {

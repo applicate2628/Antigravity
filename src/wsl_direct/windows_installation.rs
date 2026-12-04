@@ -61,7 +61,9 @@ mod runtime_assets;
 pub(crate) use runtime_assets::PackageAssets;
 #[path = "windows_installation/legacy_guard.rs"]
 mod legacy_guard;
-pub(crate) use legacy_guard::{admit_legacy_write, admit_native_binary, canonical_installed, LegacyNativeWrite};
+pub(crate) use legacy_guard::{
+    admit_legacy_write, admit_native_binary, admit_native_binary_for_rollback, canonical_installed, LegacyNativeWrite,
+};
 #[path = "../user_state_location.rs"]
 mod user_state_location;
 use super::desktop_hook;
@@ -849,11 +851,19 @@ pub(crate) fn require_legacy_archive_backup_absence(root: &CheckedPath) -> Resul
 pub(crate) fn require_reverted_desktop_for_native_rollback(bound: &BoundInstallation,
     expected: &ApplyCurrentObservation) -> Result<()> {
     let authority = Authority::open_for_apply(bound, false, Some(expected))?;
-    if !matches!(authority.current.mode, Mode::SettledUnchanged | Mode::SettledReverted) {
+    require_reverted_desktop_held(bound, &authority.slot, &authority.current)
+}
+
+fn require_reverted_desktop_held(bound: &BoundInstallation, slot: &CheckedPath, current: &Current) -> Result<()> {
+    if !matches!(current.mode, Mode::SettledUnchanged | Mode::SettledReverted) {
         return Err("MaintenanceRequired: canonical WSL archive rollback must settle first".into());
     }
     shadow_clear(bound.archive.as_path())?;
     require_legacy_archive_backup_absence(&bound.root)?;
+    if vendor_deactivation_settled(slot, current)? {
+        checked_vendor_deactivation_binding(bound)?;
+        return Ok(());
+    }
     if desktop_hook::inspect_archive(bound.bytes()).map_err(|error| error.to_string())?.hook_status
         != desktop_hook::HookStatus::Prepared {
         return Err("MaintenanceRequired: restored Desktop archive is not the recognized original".into());
@@ -1272,6 +1282,18 @@ impl Binding {
     }
 }
 impl BoundInstallation {
+    fn pin_vendor_login_archive(&self, host: &CheckedPath) -> Result<(bool, CheckedPath)> {
+        let archive = CheckedPath::open(self.archive.as_path(), PathKind::File, PathPurpose::Review)?;
+        if archive.native_id() != self.archive.native_id() || archive.read_snapshot()? != self.bytes {
+            return Err("CurrentChanged: WSL vendor login archive differs from the observed producer".into());
+        }
+        host.recheck()?;
+        let host_path = host.as_path().to_str().ok_or("runtime host encoding")?;
+        let inspection = desktop_hook::inspect_gui_archive(self.bytes(), host_path)
+            .map_err(|error| error.to_string())?;
+        Ok((inspection.vendor_login_environment, archive))
+    }
+
     pub(crate) fn open(executable: &Path) -> Result<Self> {
         let parsed = WindowsExecutablePath::parse(executable.as_os_str())?;
         let mut exe = CheckedPath::open(parsed.as_path(), PathKind::File, PathPurpose::Executable)?;
@@ -2377,6 +2399,7 @@ enum OperationKind {
     ConfigureGatewayRules,
     RetireGatewayRules,
     VendorUpdate,
+    VendorDeactivation,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2679,6 +2702,14 @@ impl ReceivedSlotCurrent {
         }
     }
 
+    fn keep_vendor_deactivation_history(&mut self, prior: Current) -> Result<()> {
+        self.aliases.push(prior.binding);
+        let deployment = prior.runtime_deployment.received()?.clone();
+        self.runtime_objects.extend([deployment.host.native_id.clone(), deployment.gate.native_id.clone()]);
+        self.historical_deployments.push(deployment);
+        Ok(())
+    }
+
     fn check_companion(&self) -> Result<()> {
         match &self.companion_issue {
             Some(cause) => Err(format!("RecoveryRequired: supersession companion is unconfirmed: {cause}")),
@@ -2706,6 +2737,7 @@ enum Settlement {
     RuntimeUpgrade(runtime_upgrade::UpgradeOutcome),
     GatewayRules(gateway_rules::GatewayOutcome),
     VendorUpdate(runtime_upgrade::VendorUpdateOutcome),
+    VendorDeactivation(VendorDeactivationSettlement),
     Supersession(Supersession),
 }
 
@@ -2912,6 +2944,8 @@ fn receive_raw_current_with_hold(slot: &CheckedPath, hold: Option<&HeldTaggedCur
     if let Some(op) = &c.active_operation {
         if matches!(op.kind, OperationKind::VendorUpdate) {
             runtime_upgrade::receive_vendor_pending(slot, &c, op)?;
+        } else if op.kind == OperationKind::VendorDeactivation {
+            receive_vendor_deactivation_pending(slot, &c, op)?;
         } else if matches!(op.kind, OperationKind::UpgradeRuntime | OperationKind::RollbackRuntime) {
             runtime_upgrade::receive_pending(slot, &c, op)?;
         } else if matches!(op.kind, OperationKind::ConfigureGatewayRules | OperationKind::RetireGatewayRules) {
@@ -2940,10 +2974,14 @@ fn receive_raw_current_with_hold(slot: &CheckedPath, hold: Option<&HeldTaggedCur
         }
         }
     }
+    let mut vendor_deactivation = None;
     let history = if c.mode == Mode::Superseded {
         Some(receive_supersession(slot, &c)?)
     } else {
-        if c.settled.is_some() { receive_settlement_with_hold(slot, &c, hold)?; }
+        if c.settled.is_some() {
+            let (_, _, prior) = receive_settlement_and_history(slot, &c, hold)?;
+            vendor_deactivation = prior;
+        }
         None
     };
     if c.mode == Mode::SettledApplied {
@@ -2954,6 +2992,7 @@ fn receive_raw_current_with_hold(slot: &CheckedPath, hold: Option<&HeldTaggedCur
     let mut received = ReceivedSlotCurrent { current: c, digest: hash(&bytes), aliases: Vec::new(),
         runtime_objects: Vec::new(), historical_deployments: Vec::new(), companion_issue: None };
     if let Some(history) = history { received.keep_history(history); }
+    if let Some(prior) = vendor_deactivation { received.keep_vendor_deactivation_history(prior)?; }
     Ok(received)
 }
 fn receive_supersession(slot: &CheckedPath, current: &Current) -> Result<SupersededHistory> {
@@ -3071,9 +3110,17 @@ fn receive_settlement(slot: &CheckedPath, c: &Current) -> Result<(TargetState, O
 fn receive_settlement_with_hold(
     slot: &CheckedPath, c: &Current, hold: Option<&HeldTaggedCurrent>,
 ) -> Result<(TargetState, Option<archive_install::AppliedArchive>)> {
+    let (target, applied, _) = receive_settlement_and_history(slot, c, hold)?;
+    Ok((target, applied))
+}
+
+fn receive_settlement_and_history(
+    slot: &CheckedPath, c: &Current, hold: Option<&HeldTaggedCurrent>,
+) -> Result<(TargetState, Option<archive_install::AppliedArchive>, Option<Current>)> {
     c.require_operation_authority()?;
     let settled = c.settled.as_ref().ok_or("canonical settlement absent")?;
     let evidence: Settlement = decode(&reference(slot, &settled.evidence)?)?;
+    let mut vendor_deactivation = None;
     let (target, applied) = match evidence {
         Settlement::Enrollment(target) if c.mode == Mode::SettledUnchanged => {
             if c.clean_predecessors_sha256.is_some() {
@@ -3120,15 +3167,24 @@ fn receive_settlement_with_hold(
             }
             (resolution.outcome.target, resolution.outcome.applied)
         }
-        Settlement::RuntimeUpgrade(outcome) => runtime_upgrade::receive_settled(slot, c, &outcome)?,
+        Settlement::RuntimeUpgrade(outcome) => {
+            let (target, applied, history) = runtime_upgrade::receive_settled(slot, c, &outcome)?;
+            vendor_deactivation = history;
+            (target, applied)
+        }
         Settlement::GatewayRules(outcome) => gateway_rules::receive_settled(slot, c, &outcome, hold)?,
         Settlement::VendorUpdate(outcome) => runtime_upgrade::receive_vendor_settled(slot, c, &outcome)?,
+        Settlement::VendorDeactivation(outcome) => {
+            let (target, prior) = receive_vendor_deactivation_settlement(slot, c, &outcome)?;
+            vendor_deactivation = Some(prior);
+            (target, None)
+        }
         _ => return Err("settlement evidence kind conflict".into()),
     };
     if target != settled.target || json(&applied)? != json(&settled.applied)? {
         return Err("settlement payload differs from current state".into());
     }
-    Ok((target, applied))
+    Ok((target, applied, vendor_deactivation))
 }
 
 fn enrollment_evidence(current: &Current, target: TargetState) -> Settlement {
@@ -3250,12 +3306,14 @@ impl HistoricalPredecessor {
 struct SlotLookup {
     selected: Option<(CheckedPath, Current, String)>,
     predecessors: Vec<HistoricalPredecessor>,
+    selected_vendor_deactivation: bool,
 }
 impl SlotLookup {
     fn is_clean_replacement(&self) -> bool {
         match &self.selected {
             None => !self.predecessors.is_empty(),
             Some((_, current, _)) => current.mode == Mode::SettledUnchanged
+                && !self.selected_vendor_deactivation
                 && (current.clean_predecessors_sha256.is_some() || !self.predecessors.is_empty()),
         }
     }
@@ -3403,6 +3461,7 @@ fn lookup_slots_with_hold(namespace: &CheckedPath, bound: &BoundInstallation,
             if !same_location {
                 return Err("LocatorConflict: moved installation requires explicit rebind".into());
             }
+            result.selected_vendor_deactivation = vendor_deactivation_settled(&slot, current)?;
             result.selected = Some((slot, received.current, received.digest));
         }
     }
@@ -5379,12 +5438,6 @@ fn receive_vendor_supersession_candidate(bound: &BoundInstallation, cancelled: &
         known, namespace, slot, companion, confirmation, evidence, bytes, fingerprint, already_published })
 }
 
-/// Read-only observation for an explicit metadata-only confirmation.
-pub(crate) fn observe_vendor_supersession(bound: &BoundInstallation, cancelled: &AtomicBool)
-    -> Result<VendorSupersessionConfirmation> {
-    Ok(receive_vendor_supersession_candidate(bound, cancelled)?.confirmation)
-}
-
 /// Metadata keeper only. The supplied confirmation must cover the exact
 /// Pending, completed history, and selected replacement. Pending is retained.
 pub(crate) fn record_vendor_supersession(bound: &BoundInstallation, confirmation: &VendorSupersessionConfirmation,
@@ -5539,6 +5592,254 @@ fn vendor_update_observation(bound: &BoundInstallation, slot: &CheckedPath, curr
         new_parent_id: binding.parent.clone(), new_resources_id: binding.resources.clone(), new_archive_id: binding.archive.clone(),
         new_executable_sha256: decode_hash(&binding.executable_digest)?, new_archive_sha256: decode_hash(&binding.archive_digest)?,
         new_binding_sha256: decode_hash(&hash(&json(&binding)?))? })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VendorDeactivationObservation {
+    slot_id: String,
+    current_sha256: [u8; 32],
+    replacement: Binding,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VendorDeactivationIntent {
+    schema: u32,
+    slot_id: String,
+    operation_id: String,
+    prior_current: EvidenceRef,
+    replacement: Binding,
+    saved_settings_sha256: [u8; 32],
+    rules: gateway_rules::VendorRetirementPlan,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VendorDeactivationSettlement {
+    schema: u32,
+    pending: EvidenceRef,
+    rule_steps: Vec<EvidenceRef>,
+    rule_final_checks: Vec<EvidenceRef>,
+}
+
+fn vendor_deactivation_settled(slot: &CheckedPath, current: &Current) -> Result<bool> {
+    if current.mode != Mode::SettledUnchanged { return Ok(false); }
+    let evidence = &current.settled.as_ref().ok_or("canonical settlement absent")?.evidence;
+    Ok(matches!(decode::<Settlement>(&reference(slot, evidence)?)?, Settlement::VendorDeactivation(_)))
+}
+
+fn pin_desktop_archive_for_readback(bound: &BoundInstallation) -> Result<CheckedPath> {
+    // ReplaceSource permits delete sharing. This read-only operation can hold
+    // the archive against replacement and writes from admission through readback.
+    let archive = CheckedPath::open(bound.archive.as_path(), PathKind::File, PathPurpose::Source)?;
+    if archive.native_id() != bound.archive.native_id() {
+        return Err("CurrentChanged: replacement archive identity differs".into());
+    }
+    Ok(archive)
+}
+
+fn recheck_vendor_deactivation_paths(bound: &BoundInstallation, archive: &CheckedPath) -> Result<()> {
+    bound.revalidate_context()?;
+    require_legacy_native_only(&bound.root)?;
+    bound.parent.recheck()?;
+    bound.root.recheck()?;
+    bound.resources.recheck()?;
+    bound.exe.recheck()?;
+    archive.recheck()
+}
+
+fn checked_vendor_deactivation_binding(bound: &BoundInstallation) -> Result<Binding> {
+    let archive = pin_desktop_archive_for_readback(bound)?;
+    bound.require_desktop_anchor()?;
+    recheck_vendor_deactivation_paths(bound, &archive)?;
+    if hash(&bound.exe.read_snapshot()?) != bound.executable_digest || archive.read_snapshot()? != bound.bytes {
+        return Err("CurrentChanged: replacement Desktop bytes changed".into());
+    }
+    desktop_hook::require_vendor_archive_without_wsl_hook(bound.bytes())
+        .map_err(|error| format!("RecoveryRequired: {error}"))?;
+    bound.binding()
+}
+
+fn require_vendor_deactivation_replacement(prior: &Current, replacement: &Binding) -> Result<()> {
+    if prior.schema != 3 || prior.mode != Mode::SettledApplied
+        || replacement == &prior.binding || replacement.archive_digest == prior.binding.archive_digest {
+        return Err("RecoveryRequired: vendor deactivation requires a distinct archive and prior applied runtime".into());
+    }
+    Ok(())
+}
+
+fn observe_vendor_deactivation_held(bound: &BoundInstallation, slot_id: &str, authority: &Authority)
+    -> Result<Option<VendorDeactivationObservation>> {
+    let (fresh, digest) = receive_current(&authority.slot)?;
+    if fresh.slot_id != slot_id || digest != authority.digest || !ordinal(&fresh.locator, &bound.root.locator)? {
+        return Err("CurrentChanged: vendor deactivation slot, revision or locator differs".into());
+    }
+    let replacement = match &fresh.active_operation {
+        Some(op) if fresh.mode == Mode::Pending && op.kind == OperationKind::VendorDeactivation => {
+            let (intent, _) = receive_vendor_deactivation_pending(&authority.slot, &fresh, op)?;
+            let replacement = checked_vendor_deactivation_binding(bound)?;
+            if replacement != intent.replacement {
+                return Err("RecoveryRequired: pending vendor deactivation replacement differs".into());
+            }
+            replacement
+        }
+        None if fresh.mode == Mode::SettledApplied && fresh.binding != bound.binding()? => {
+            let replacement = checked_vendor_deactivation_binding(bound)?;
+            require_vendor_deactivation_replacement(&fresh, &replacement)?;
+            let deployment = fresh.runtime_deployment.received()?;
+            deployment.receive_receipt(&authority.slot)?;
+            let _host = deployment.receive_host(&authority.slot)?;
+            replacement
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(VendorDeactivationObservation { slot_id: fresh.slot_id,
+        current_sha256: clean_current_digest(&digest)?, replacement }))
+}
+
+/// Deactivation-only observation. Apply's patchability requirement does not
+/// grant or restrict a different operation on this replacement archive.
+pub(crate) fn observe_vendor_deactivation(bound: &BoundInstallation, slot_id: &str)
+    -> Result<Option<VendorDeactivationObservation>> {
+    let authority = Authority::open(bound, false, true)?;
+    observe_vendor_deactivation_held(bound, slot_id, &authority)
+}
+
+fn receive_vendor_deactivation_pending(slot: &CheckedPath, pending: &Current, op: &Operation)
+    -> Result<(VendorDeactivationIntent, Current)> {
+    let intent: VendorDeactivationIntent = decode(&reference(slot, &op.intent)?)?;
+    let prior: Current = decode(&reference(slot, &intent.prior_current)?)?;
+    current_shape(&prior, &pending.slot_id)?;
+    require_vendor_deactivation_replacement(&prior, &intent.replacement)?;
+    if pending.mode != Mode::Pending || pending.active_operation.as_ref() != Some(op)
+        || op.kind != OperationKind::VendorDeactivation || !id_valid(&op.id)
+        || intent.schema != 1 || intent.slot_id != pending.slot_id || intent.operation_id != op.id
+        || intent.prior_current.digest != op.prior_current_digest
+        || intent.prior_current.path != format!("current.previous.{}.json", prior.revision)
+        || prior.revision.checked_add(1) != Some(pending.revision) || prior.locator != pending.locator
+        || prior.binding != pending.binding || prior.schema != pending.schema
+        || prior.clean_predecessors_sha256 != pending.clean_predecessors_sha256
+        || json(&prior.runtime_deployment)? != json(&pending.runtime_deployment)?
+    {
+        return Err("RecoveryRequired: vendor deactivation Pending provenance differs".into());
+    }
+    receive_settlement(slot, &prior)?;
+    let deployment = prior.runtime_deployment.received()?;
+    deployment.receive_receipt(slot)?;
+    gateway_rules::validate_vendor_deactivation_retirement(slot, deployment, &intent.rules)?;
+    Ok((intent, prior))
+}
+
+fn receive_vendor_deactivation_settlement(slot: &CheckedPath, current: &Current, outcome: &VendorDeactivationSettlement)
+    -> Result<(TargetState, Current)> {
+    let pending: Current = decode(&reference(slot, &outcome.pending)?)?;
+    current_shape(&pending, &current.slot_id)?;
+    let op = pending.active_operation.as_ref().ok_or("vendor deactivation Pending operation absent")?;
+    let (intent, prior) = receive_vendor_deactivation_pending(slot, &pending, op)?;
+    if outcome.schema != 1 || current.schema != 3 || current.mode != Mode::SettledUnchanged
+        || !matches!(current.runtime_deployment, DeploymentField::Present(None))
+        || current.locator != pending.locator || current.binding != intent.replacement
+        || current.clean_predecessors_sha256 != pending.clean_predecessors_sha256
+        || outcome.pending.path != format!("current.previous.{}.json", pending.revision)
+        || pending.revision.checked_add(1) != Some(current.revision)
+    {
+        return Err("RecoveryRequired: vendor deactivation settlement provenance differs".into());
+    }
+    let intent_path = slot.path.join(&op.intent.path);
+    let directory = intent_path.parent().ok_or("vendor deactivation evidence directory absent")?;
+    gateway_rules::receive_vendor_deactivation_rule_steps(slot, directory, &intent.rules, &outcome.rule_steps)?;
+    gateway_rules::receive_vendor_final_checks(slot, directory, &intent.rules, &outcome.rule_final_checks)?;
+    Ok((TargetState { digest: intent.replacement.archive_digest, metadata: intent.replacement.archive_metadata }, prior))
+}
+
+struct VendorDeactivationWindow<'a, W> {
+    bound: &'a BoundInstallation,
+    archive: &'a CheckedPath,
+    replacement: &'a Binding,
+    cancel: &'a AtomicBool,
+    inner: &'a mut W,
+}
+impl<W: MaintenanceWindow> MaintenanceWindow for VendorDeactivationWindow<'_, W> {
+    fn ensure_held(&mut self) -> Result<()> {
+        self.inner.ensure_held()?;
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err("Cancelled: vendor deactivation".into());
+        }
+        recheck_vendor_deactivation_paths(self.bound, self.archive)?;
+        if identity(&self.archive.file)? != self.replacement.archive_metadata {
+            return Err("CurrentChanged: vendor deactivation replacement metadata differs".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn settle_vendor_deactivation<W: MaintenanceWindow>(
+    bound: BoundInstallation,
+    expected: &VendorDeactivationObservation,
+    saved: &[u8; 32],
+    mut runner: Option<&mut dyn gateway_rules::GatewayRuleRunner>,
+    cancel: &AtomicBool,
+    window: &mut W,
+) -> Result<ApplyCurrentObservation, gateway_rules::GatewayRuleError> {
+    use gateway_rules::GatewayRuleError;
+    let mut authority = Authority::open(&bound, false, true)?;
+    let archive = pin_desktop_archive_for_readback(&bound)?;
+    if observe_vendor_deactivation_held(&bound, &expected.slot_id, &authority)?.as_ref() != Some(expected) {
+        return Err("CurrentChanged: vendor deactivation observation differs".into());
+    }
+    let mut window = VendorDeactivationWindow {
+        bound: &bound, archive: &archive, replacement: &expected.replacement, cancel, inner: window,
+    };
+    window.ensure_held()?;
+    authority.admit_maintenance_gate()?;
+    let resumed = authority.current.mode == Mode::Pending;
+    let (intent, directory) = if resumed {
+        let op = authority.current.active_operation.as_ref().ok_or("vendor deactivation operation absent")?;
+        let (intent, _) = receive_vendor_deactivation_pending(&authority.slot, &authority.current, op)?;
+        if intent.saved_settings_sha256 != *saved {
+            return Err("RecoveryRequired: saved vendor deactivation intent changed".into());
+        }
+        let path = authority.slot.path.join(&op.intent.path);
+        (intent, path.parent().ok_or("vendor deactivation evidence directory absent")?.to_owned())
+    } else {
+        let rules = gateway_rules::plan_vendor_deactivation_retirement(
+            &authority, runner.as_mut().map(|runner| &mut **runner as &mut dyn gateway_rules::GatewayRuleRunner), cancel,
+        )?;
+        let intent = VendorDeactivationIntent { schema: 1, slot_id: expected.slot_id.clone(),
+            operation_id: unique_id()?, prior_current: authority.retain_current()?,
+            replacement: expected.replacement.clone(), saved_settings_sha256: *saved, rules };
+        let directory = authority.evidence_dir("vendor-deactivation")?;
+        let intent_ref = authority.save(&directory, "intent.json", &json(&intent)?)?;
+        let mut pending = authority.current.clone();
+        pending.revision = pending.revision.checked_add(1).ok_or("canonical revision overflow")?;
+        pending.mode = Mode::Pending;
+        pending.settled = None;
+        pending.active_operation = Some(Operation {
+            id: intent.operation_id.clone(), kind: OperationKind::VendorDeactivation,
+            intent: intent_ref, prior_current_digest: intent.prior_current.digest.clone(),
+        });
+        authority.publish_with_namespace(pending, None, || window.ensure_held())?;
+        (intent, directory)
+    };
+    let rule_steps = gateway_rules::execute_vendor_retirement(
+        &bound, &authority, &directory, &intent.rules, &mut runner, &mut window, cancel,
+    )?;
+    window.ensure_held().map_err(GatewayRuleError::from)?;
+    let rule_final_checks = gateway_rules::recheck_vendor_retirement(&authority, &directory, &intent.rules, &mut runner, cancel)?;
+    let outcome = VendorDeactivationSettlement { schema: 1, pending: authority.retain_current()?,
+        rule_steps, rule_final_checks };
+    let evidence_directory = authority.evidence_dir("vendor-deactivation-settlement")?;
+    let evidence = authority.save(&evidence_directory, "outcome.json", &json(&Settlement::VendorDeactivation(outcome.clone()))?)?;
+    let mut settled = authority.current.clone();
+    settled.revision = settled.revision.checked_add(1).ok_or("canonical revision overflow")?;
+    settled.binding = intent.replacement;
+    settled.mode = Mode::SettledUnchanged;
+    settled.active_operation = None;
+    settled.runtime_deployment = DeploymentField::Present(None);
+    let (target, _) = receive_vendor_deactivation_settlement(&authority.slot, &settled, &outcome)?;
+    settled.settled = Some(Settled { evidence, target, applied: None });
+    authority.publish_with_namespace(settled, None, || window.ensure_held())?;
+    authority.apply_current().map_err(GatewayRuleError::from)
 }
 
 pub(crate) fn observe_vendor_update(bound: &BoundInstallation) -> Result<VendorUpdateObservation> {
@@ -5813,6 +6114,55 @@ pub(crate) struct VendorLane {
     _lease: Lease,
     _vendor: super::process_identity::ProcessIdentity,
     _image: CheckedPath,
+}
+/// Non-replaceable pins for the carrier's checked producer through child spawn.
+pub(crate) struct VendorLoginProducer {
+    _archive: CheckedPath,
+    _passthrough_host: Option<CheckedPath>,
+}
+
+#[cfg(test)]
+impl VendorLoginProducer {
+    /// An inert synthetic 2.38 producer for the command-building fixture.
+    /// Readback uses the same native archive pin and hook verifier as the lane.
+    pub(crate) fn fixture(parent: &Path, host: CheckedPath) -> Result<(PathBuf, Self)> {
+        let root = rollback_fixture_directory(parent)?;
+        let host_path = host.as_path().to_str().ok_or("runtime fixture host encoding")?;
+        let candidate = desktop_hook::prepare_gui_archive(&desktop_hook::pristine_desktop_238_fixture(), host_path)
+            .map_err(|error| error.to_string())?;
+        let desktop = context_tests::create_synthetic_desktop_with_archive(&root.join("desktop"), &candidate.bytes)?;
+        let bound = BoundInstallation::open(&desktop)?;
+        let (imports, archive) = bound.pin_vendor_login_archive(&host)?;
+        if !imports { return Err("runtime fixture did not receive the 2.38 login hook".into()); }
+        Ok((desktop, Self { _archive: archive, _passthrough_host: Some(host) }))
+    }
+}
+
+impl VendorLane {
+    /// Both recognized shapes hold their pins. Only the newer hook imports
+    /// the carrier. Foreign or ambiguous code fails the checked reader.
+    pub(crate) fn pin_login_producer(&self, runtime: Option<&RuntimeRead>) -> Result<(bool, VendorLoginProducer)> {
+        self._vendor.recheck()?;
+        if !self._vendor.alive()? { return Err("vendor instance already retired".into()); }
+        self._image.recheck()?;
+        if let Some(runtime) = runtime {
+            if runtime.bound.exe.native_id() != self._image.native_id() {
+                return Err("vendor login producer differs from the held runtime Desktop".into());
+            }
+            let (imports, archive) = runtime.bound.pin_vendor_login_archive(&runtime.host)?;
+            return Ok((imports, VendorLoginProducer { _archive: archive, _passthrough_host: None }));
+        }
+        // The lane's pinned image selects this installation, without using a
+        // second caller locator or requiring a selected runtime for passthrough.
+        let bound = BoundInstallation::open(self._image.as_path())?;
+        if bound.exe.native_id() != self._image.native_id() {
+            return Err("vendor login producer differs from the held vendor image".into());
+        }
+        let current = std::env::current_exe().map_err(|error| error.to_string())?;
+        let host = CheckedPath::open(&current, PathKind::File, PathPurpose::Executable)?;
+        let (imports, archive) = bound.pin_vendor_login_archive(&host)?;
+        Ok((imports, VendorLoginProducer { _archive: archive, _passthrough_host: Some(host) }))
+    }
 }
 /// One observed-vendor lane for selected and passthrough consumers alike.
 /// This coordination grants no installation, network or termination authority.
@@ -6333,6 +6683,9 @@ fn recover_inner<W: MaintenanceWindow>(
     }
     if matches!(op.kind, OperationKind::UpgradeRuntime | OperationKind::RollbackRuntime) {
         return runtime_upgrade::recover(bound, authority, op, window);
+    }
+    if op.kind == OperationKind::VendorDeactivation {
+        return Err("RecoveryRequired: repeat full deactivation to receive its Pending operation".into());
     }
     recover_archive_operation(&bound, authority, op, window, None, None)
 }

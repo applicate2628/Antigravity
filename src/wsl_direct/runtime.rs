@@ -127,7 +127,31 @@ fn rollback_slot(current: &ApplyCurrentObservation) -> Option<&str> {
     }
 }
 
-pub(crate) fn revert_installed_wsl(settings: &Settings, saved: &[u8; 32], cancellation: &AtomicBool)
+enum RollbackTargetCurrent {
+    Existing(ApplyCurrentObservation),
+    VendorReplacement(crate::windows_coordinator::windows_installation::VendorDeactivationObservation),
+}
+
+enum DesktopRollbackTarget {
+    Existing(DesktopApplyTarget),
+    VendorReplacement {
+        root: CheckedPath,
+        anchor: CheckedPath,
+        observation: crate::windows_coordinator::windows_installation::VendorDeactivationObservation,
+    },
+}
+
+pub(crate) fn deactivate_installed_wsl(settings: &Settings, saved: &[u8; 32], cancellation: &AtomicBool)
+    -> Result<SelectionPreparation, String> {
+    revert_installed_wsl_inner(settings, saved, cancellation, true)
+}
+
+fn revert_installed_wsl(settings: &Settings, saved: &[u8; 32], cancellation: &AtomicBool)
+    -> Result<SelectionPreparation, String> {
+    revert_installed_wsl_inner(settings, saved, cancellation, false)
+}
+
+fn revert_installed_wsl_inner(settings: &Settings, saved: &[u8; 32], cancellation: &AtomicBool, full_deactivation: bool)
     -> Result<SelectionPreparation, String> {
     use crate::windows_coordinator::{self as coordinator, windows_installation as owner};
 
@@ -171,17 +195,33 @@ pub(crate) fn revert_installed_wsl(settings: &Settings, saved: &[u8; 32], cancel
         let result = if expected.is_empty() {
             owner::require_unowned_desktop_hook_absence(&root).map(|()| None)
         } else {
-            (|| -> Result<Option<ApplyCurrentObservation>, String> {
+            (|| -> Result<Option<RollbackTargetCurrent>, String> {
+                let [slot] = expected.as_slice() else {
+                    return Err("RecoveryRequired: WSL rollback requires one exact active slot".into());
+                };
                 let bound = bind_checked_desktop(&root, &anchor)?;
+                if full_deactivation {
+                    if let Some(replacement) = owner::observe_vendor_deactivation(&bound, slot)? {
+                        return Ok(Some(RollbackTargetCurrent::VendorReplacement(replacement)));
+                    }
+                }
                 let current = owner::observe_apply_current(&bound)?;
-                if expected.len() != 1 || rollback_slot(&current) != Some(expected[0]) {
+                if rollback_slot(&current) != Some(*slot) {
                     return Err("RecoveryRequired: WSL rollback requires the exact settled or recoverable Current".into());
                 }
-                Ok(Some(current))
+                Ok(Some(RollbackTargetCurrent::Existing(current)))
             })()
         };
         match result {
-            Ok(Some(current)) => targets.push((index, DesktopApplyTarget { root, anchor, current })),
+            Ok(Some(current)) => {
+                let target = match current {
+                    RollbackTargetCurrent::Existing(current) =>
+                        DesktopRollbackTarget::Existing(DesktopApplyTarget { root, anchor, current }),
+                    RollbackTargetCurrent::VendorReplacement(observation) =>
+                        DesktopRollbackTarget::VendorReplacement { root, anchor, observation },
+                };
+                targets.push((index, target));
+            }
             Ok(None) => {}
             Err(error) => {
                 let failure = rollback_failure(index, anchor.as_path(), error, cancellation);
@@ -212,12 +252,37 @@ pub(crate) fn revert_installed_wsl(settings: &Settings, saved: &[u8; 32], cancel
     let mut completed_roots = Vec::new();
     for (index, mut target) in targets {
         let name = format!("Desktop ({})", index + 1);
-        let desktop = target.anchor.as_path().to_owned();
-        let operation = (|| -> Result<(), String> {
+        let desktop = match &target {
+            DesktopRollbackTarget::Existing(target) => target.anchor.as_path(),
+            DesktopRollbackTarget::VendorReplacement { anchor, .. } => anchor.as_path(),
+        }.to_owned();
+        let operation = (|| -> Result<&'static str, String> {
             check_apply_intent(saved, cancellation)?;
             let mut window = SavedIntentMaintenance {
                 inner: GuiMaintenance { desktop: &desktop, powershell: coordinator::system_powershell_program()?, cancellation },
                 settings, saved: *saved,
+            };
+            let target = match &mut target {
+                DesktopRollbackTarget::VendorReplacement { root, anchor, observation } => {
+                    let _settings_pin = crate::settings::pin_saved_intent(saved)?;
+                    let bound = bind_checked_desktop(root, anchor)?;
+                    let mut runner = coordinator::gateway_native::WindowsGatewayRuleRunner::new(owner::new_request_id)?;
+                    let settled = owner::settle_vendor_deactivation(bound, observation, saved, Some(&mut runner), cancellation, &mut window)
+                        .map_err(|error| {
+                            if matches!(error, owner::gateway_rules::GatewayRuleError::NeedsElevation) {
+                                preparation.needs_elevation = true;
+                            }
+                            if matches!(error, owner::gateway_rules::GatewayRuleError::CancelledBeforeMutation) {
+                                error.to_string()
+                            } else {
+                                format!("RecoveryRequired: {error}")
+                            }
+                        })?;
+                    let bound = bind_checked_desktop(root, anchor)?;
+                    owner::require_reverted_desktop_for_native_rollback(&bound, &settled)?;
+                    return Ok("Старое развёртывание WSL отключено. Новый архив Desktop сохранён.");
+                }
+                DesktopRollbackTarget::Existing(target) => target,
             };
             let bound = target.receive_current()?;
             match &target.current {
@@ -237,12 +302,14 @@ pub(crate) fn revert_installed_wsl(settings: &Settings, saved: &[u8; 32], cancel
             }
             check_apply_intent(saved, cancellation)?;
             let bound = target.receive_current()?;
-            if !owner::checked_archive_is_applied(&bound, &target.current)? { return Ok(()); }
+            if !owner::checked_archive_is_applied(&bound, &target.current)? {
+                return Ok("Исходный архив Desktop восстановлен.");
+            }
             if runtime_installed_for_apply(&target.current, &bound)? {
                 let read = owner::admit_runtime_read_checked(bound, "wsl-gui-v2", &target.current)?;
                 let old_host = checked_runtime_host(&read)?;
                 drop(read);
-                retire_desktop_gateway_rules(&mut target, &old_host, &[], &mut window, cancellation)
+                retire_desktop_gateway_rules(target, &old_host, &[], &mut window, cancellation)
                     .map_err(|error| {
                         if matches!(error, owner::gateway_rules::GatewayRuleError::NeedsElevation) {
                             preparation.needs_elevation = true;
@@ -255,16 +322,20 @@ pub(crate) fn revert_installed_wsl(settings: &Settings, saved: &[u8; 32], cancel
             target.current = owner::prepare_revert_checked(bound, None, &mut window, &target.current)?
                 .execute_with_current()?;
             target.receive_current()?;
-            Ok(())
+            Ok("Исходный архив Desktop восстановлен.")
         })();
+        let root = match target {
+            DesktopRollbackTarget::Existing(target) => target.root,
+            DesktopRollbackTarget::VendorReplacement { root, .. } => root,
+        };
         let result = match operation {
-            Ok(()) => {
-                completed_roots.push(target.root);
+            Ok(message) => {
+                completed_roots.push(root);
                 TargetApplyResult { name, state: WslTargetState::NotApplied,
-                    detail: Some("Исходный архив Desktop восстановлен.".into()), diagnostic: None }
+                    detail: Some(message.into()), diagnostic: None }
             }
             Err(error) => {
-                preparation.blocked_desktops.push(target.root);
+                preparation.blocked_desktops.push(root);
                 rollback_failure(index, &desktop, error, cancellation)
             }
         };

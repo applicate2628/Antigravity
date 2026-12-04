@@ -973,10 +973,7 @@ impl App {
                 WslRefreshOutcome::Failed => "не удалось",
                 WslRefreshOutcome::Unconfirmed => "не подтверждено",
             };
-            rows.push(Row::WslInfo(format!(
-                "Обновление списка №{}: {outcome}",
-                result.attempt
-            )));
+            rows.push(Row::WslInfo(format!("Обновление списка: {outcome}")));
         }
         if show_configuration {
             rows.extend(
@@ -1867,6 +1864,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn wsl_refresh_is_available_without_configuration_and_queued_refresh_offers_cancel() {
+        use crate::wsl_api::{RegistrationFreshness, WslRefreshOutcome, WslRefreshResult};
+
         let (worker, _commands) = crate::ops::test_worker();
         let snapshot = WslStatus::default();
         let mut rows = Vec::new();
@@ -1886,6 +1885,21 @@ mod tests {
         assert!(rows.contains(&Row::WslCancel));
         assert!(!rows.contains(&Row::WslRefresh));
         assert!(App::wsl_idle(Some(&queued)).is_err());
+
+        for attempt in [1, 3] {
+            let completed = WslStatus {
+                registration_freshness: RegistrationFreshness::Current,
+                refresh_result: Some(WslRefreshResult { attempt, outcome: WslRefreshOutcome::Completed }),
+                ..WslStatus::default()
+            };
+            rows.clear();
+            App::wsl_rows(&completed, &mut rows);
+            assert!(rows == [
+                Row::WslInfo("Дистрибутивы WSL не найдены".into()),
+                Row::WslInfo("Обновление списка: завершено".into()),
+                Row::WslRefresh,
+            ]);
+        }
 
         let earlier_eligible = WslStatus {
             desktop_target: crate::wsl_api::DesktopDiscovery::Present,
